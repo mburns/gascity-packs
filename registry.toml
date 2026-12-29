@@ -396,3 +396,16 @@ schema = 1
     commit = "510a4e22a34d325063fe24f77038c004221b7e7e"
     hash = "sha256:e4d85af1e0e202e30785ac33ac12c83f26dba1cc61de22573d3ac5f8ea9e80de"
     description = "First release under the new name; the pack was renamed from contributing. Carries everything since contributing 0.2.1: the mol-contributing-* formula set, renamed lifecycle skills with an orchestrated umbrella, default-branch resolution from the local ref, and bead commands routed through gc. Imports must switch from //contributing to //contributing-to-gascity."
+
+[[pack]]
+  name = "git-notes"
+  description = "Git-notes-backed project memory for Gas City and Beads: register commit/bead associations, record bounded decisions and verification evidence, query path context, reconcile closures, rebuild summaries, backfill from Beads metadata and opt-in sync the shareable notes ref."
+  source = "https://github.com/gastownhall/gascity-packs/tree/main/git-notes"
+  source_kind = "git"
+
+  [[pack.release]]
+    version = "0.1.0"
+    ref = "main"
+    commit = "2e1b5d2530e8a4ec226f7a81f8f2ca8881e1856f"
+    hash = "sha256:d675a1fa0e4b402c2a1a2bcc4cde59ca4ef280fa242d9610d38b5879f5c5e6e8"
+    description = "Initial git-notes pack release: storage refs, register/add/show/bead/context/doctor commands, event and scheduled reconciliation orders, rebuild recovery, explicit two-clone sync and Beads-metadata backfill."
