@@ -1,0 +1,29 @@
+{
+  "id": "kydos-i2e2",
+  "title": "[redacted fixture] sanitized closed bead",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "task",
+  "created_at": "2026-12-27T05:45:17Z",
+  "updated_at": "2026-12-27T06:05:17Z",
+  "closed_at": "2026-12-27T06:05:15Z",
+  "closed_by_session": "fixture-session",
+  "assignee": "kydos/demo",
+  "external_ref": "forgejo:git.example.invalid/demo/repo#123",
+  "metadata": {
+    "gc.work_commit": "5ea0d6f91b8ab20813acda77c4ee1a454dfde766",
+    "gc.work_branch": "forgejo/issue-123",
+    "gc.work_outcome": "shipped",
+    "forgejo_pr_head_sha": "6dc92e66b2556117843aa20530894d100f3160e0",
+    "forgejo_issue": "123",
+    "forgejo_kind": "issue",
+    "forgejo_owner": "demo",
+    "forgejo_repo": "repo",
+    "forgejo_url": "https://git.example.invalid/demo/repo/issues/123"
+  },
+  "labels": [
+    "demo"
+  ],
+  "description": "",
+  "notes": ""
+}

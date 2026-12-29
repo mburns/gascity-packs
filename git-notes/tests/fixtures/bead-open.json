@@ -1,0 +1,26 @@
+{
+  "id": "kydos-open1",
+  "title": "[redacted fixture] sanitized open bead",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "created_at": "2026-12-28T05:45:17Z",
+  "updated_at": "2026-12-28T05:45:17Z",
+  "closed_at": null,
+  "closed_by_session": null,
+  "assignee": null,
+  "external_ref": "forgejo:git.example.invalid/demo/repo#124",
+  "metadata": {
+    "gc.work_branch": "forgejo/issue-124",
+    "forgejo_issue": "124",
+    "forgejo_kind": "issue",
+    "forgejo_owner": "demo",
+    "forgejo_repo": "repo",
+    "forgejo_url": "https://git.example.invalid/demo/repo/issues/124"
+  },
+  "labels": [
+    "demo"
+  ],
+  "description": "",
+  "notes": ""
+}

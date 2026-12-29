@@ -1,0 +1,1972 @@
+#!/usr/bin/env bash
+# git-notes — Gas City git-notes pack helper.
+#
+# Commands (exposed through the pack import binding as `gc <binding> <verb>`):
+#   init register add show bead context reconcile rebuild sync backfill doctor
+#
+# Storage refs:
+#   refs/notes/gascity-events   shareable event JSONL (one object per line)
+#   refs/notes/gascity          deterministic human summary (public events only)
+#   refs/notes/gascity-private  local records, never synced or summarized
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib.sh"
+
+PROG="git-notes"
+PRE_RIG=""
+PRE_CITY=""
+
+usage() {
+    cat <<'EOF'
+Usage: gc <binding> <command> [options]
+
+Commands:
+  init       Configure this repository's stable project and bead-store identity
+  register   Register bead/commit pairs (validates bead and commits first)
+  add        Attach a bounded record to a registered bead/commit pair
+  show       Show notes for a commit (summary + records with scope/provenance)
+  bead       Show all records for a bead across annotated commits
+  context    Show public annotations for recent commits touching a path
+  reconcile  Observe Beads state and record closure observations
+  rebuild    Regenerate summaries and disposable state from validated events
+  sync       Preview or apply opt-in exchange of the shareable events ref
+  backfill   Register commits recorded in existing Beads metadata (dry-run default)
+  doctor     Diagnose dependencies, identity, records, refs and summaries
+
+Common options:
+  --rig <name>    Select a city rig (required when ambiguous)
+  --city <path>   City directory for rig/store resolution
+  --json          Emit stable structured JSON on stdout
+  -h, --help      Show help for a command
+
+Exit codes: 0 success, 1 partial failure/conflict, 2 invalid input, 3 unavailable dependency.
+EOF
+}
+
+# --- shared builders -------------------------------------------------------
+
+build_registration_event() {
+    # build_registration_event REPO PROJECT STORE BEAD COMMIT SCOPE AT [SUPERSEDES]
+    local repo="$1" project="$2" store="$3" bead="$4" commit="$5" scope="$6" at="$7" supersedes="${8:-}"
+    local id
+    id=$(event_id_for "$repo" registration "$scope" "$project" "$store" "$bead" "$commit" registration) || return 1
+    jq -cn \
+        --argjson v 1 \
+        --arg id "$id" \
+        --arg scope "$scope" \
+        --arg project "$project" \
+        --arg store "$store" \
+        --arg bead "$bead" \
+        --arg commit "$commit" \
+        --arg at "$at" \
+        --arg text "registered bead $bead" \
+        --arg supersedes "$supersedes" \
+        '{
+            v: $v, id: $id, kind: "registration", scope: $scope,
+            project: $project, store: $store, bead: $bead,
+            commit: $commit, key: "registration", at: $at, text: $text
+        } + (if $supersedes != "" then {supersedes: $supersedes} else {} end)'
+}
+
+build_closure_event() {
+    # build_closure_event REPO PROJECT STORE BEAD COMMIT SCOPE AT [CLOSED_AT]
+    local repo="$1" project="$2" store="$3" bead="$4" commit="$5" scope="$6" at="$7" closed_at="${8:-}"
+    local key id
+    if [ -n "$closed_at" ]; then
+        case "$closed_at" in
+            *[!A-Za-z0-9._:-]*)
+                # Normalize unexpected timestamp shapes to a safe key token.
+                closed_at=""
+                ;;
+        esac
+    fi
+    if [ -n "$closed_at" ]; then
+        key="closed:$closed_at"
+    else
+        key="closed:observed-first"
+    fi
+    id=$(event_id_for "$repo" closure "$scope" "$project" "$store" "$bead" "$commit" "$key") || return 1
+    jq -cn \
+        --argjson v 1 \
+        --arg id "$id" \
+        --arg scope "$scope" \
+        --arg project "$project" \
+        --arg store "$store" \
+        --arg bead "$bead" \
+        --arg commit "$commit" \
+        --arg key "$key" \
+        --arg at "$at" \
+        --arg closed_at "$closed_at" \
+        '{
+            v: $v, id: $id, kind: "closure", scope: $scope,
+            project: $project, store: $store, bead: $bead,
+            commit: $commit, key: $key, at: $at, text: "bead closed"
+        } + (if $closed_at != "" then {closed_at: $closed_at} else {} end)'
+}
+
+# --- init ------------------------------------------------------------------
+
+cmd_init() {
+    local rig="$PRE_RIG" city="$PRE_CITY" project="" store="" remote="" force=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --project) project="${2:-}"; shift 2 ;;
+            --project=*) project="${1#--project=}"; shift ;;
+            --store) store="${2:-}"; shift 2 ;;
+            --store=*) store="${1#--store=}"; shift ;;
+            --remote) remote="${2:-}"; shift 2 ;;
+            --remote=*) remote="${1#--remote=}"; shift ;;
+            --force) force=1; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,40p' "$SCRIPT_DIR/../../commands/init/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "init: unknown argument: $1" ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    resolve_context "$rig" "$city" 0
+    if [ -z "$project" ]; then project="$CTX_RIG"; fi
+    if [ -z "$store" ]; then store="$CTX_RIG"; fi
+    [ -n "$project" ] || die "init: --project is required when not running in a rig"
+    [ -n "$store" ] || die "init: --store is required when not running in a rig"
+    if [ -n "$remote" ]; then
+        git -C "$CTX_REPO" remote get-url "$remote" >/dev/null 2>&1 || die "init: git remote not found: $remote"
+    fi
+    write_config "$CTX_COMMON" "$project" "$store" "$remote" "$force" || exit 2
+    if [ "$json" = "1" ]; then
+        jq -cn --arg repo "$CTX_REPO" --arg rig "$CTX_RIG" --arg project "$project" --arg store "$store" --arg remote "$remote" \
+            '{v:1, operation:"init", repository:$repo, rig:(if $rig=="" then null else $rig end), project:$project, store:$store, remote:(if $remote=="" then null else $remote end)}'
+    else
+        printf 'initialized git-notes repository=%s project=%s store=%s%s\n' "$CTX_REPO" "$project" "$store" "${remote:+ remote=$remote}"
+    fi
+}
+
+# --- register --------------------------------------------------------------
+
+cmd_register() {
+    local rig="$PRE_RIG" city="$PRE_CITY" bead="" scope="public" supersedes="" json=0
+    local -a revs
+    revs=()
+    local end_flags=0
+    while [ $# -gt 0 ]; do
+        if [ "$end_flags" = "1" ]; then revs+=("$1"); shift; continue; fi
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --bead) bead="${2:-}"; shift 2 ;;
+            --bead=*) bead="${1#--bead=}"; shift ;;
+            --scope) scope="${2:-}"; shift 2 ;;
+            --scope=*) scope="${1#--scope=}"; shift ;;
+            --supersedes) supersedes="${2:-}"; shift 2 ;;
+            --supersedes=*) supersedes="${1#--supersedes=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/register/help.md" 2>/dev/null || usage; return 0 ;;
+            --) end_flags=1; shift ;;
+            -*) die "register: unknown option: $1" ;;
+            *) revs+=("$1"); shift ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    [ -n "$bead" ] || die "register: --bead is required"
+    [ "${#revs[@]}" -gt 0 ] || die "register: at least one commit revision is required"
+    validate_bead_id "$bead" || exit 2
+    is_valid_scope "$scope" || die "register: --scope must be public or private"
+    if [ -n "$supersedes" ]; then
+        case "$supersedes" in *[!A-Za-z0-9._:-]*|.*) die "register: invalid --supersedes value: $supersedes" ;; esac
+    fi
+    resolve_context "$rig" "$city" 0
+    load_config "$CTX_COMMON" || exit 2
+
+    # Validate the bead in the selected store before writing anything.
+    local query_rc
+    bead_query_show "$bead"
+    query_rc=$?
+    if [ "$query_rc" -eq 10 ]; then
+        die "register: $BEAD_ERR"
+    elif [ "$query_rc" -ne 0 ]; then
+        dep_die "register: $BEAD_ERR"
+    fi
+
+    local tmp commits_file events_file rev commit at line id
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-register.XXXXXX") || exit 3
+    commits_file="$tmp/commits"
+    events_file="$tmp/events.jsonl"
+    : > "$commits_file"
+    : > "$events_file"
+    local r
+    for r in "${revs[@]}"; do
+        commit=$(resolve_revision "$CTX_REPO" "$r") || { rm -rf "$tmp"; die "register: cannot resolve revision to a commit: $r"; }
+        printf '%s\n' "$commit" >> "$commits_file"
+    done
+    LC_ALL=C sort -u "$commits_file" -o "$commits_file"
+    at=$(now_utc)
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        line=$(build_registration_event "$CTX_REPO" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" "$scope" "$at" "$supersedes") || { rm -rf "$tmp"; exit 3; }
+        validate_event_line "$line" || { rm -rf "$tmp"; die "register: generated event failed validation"; }
+        printf '%s\n' "$line" >> "$events_file"
+    done < "$commits_file"
+
+    local ref="$EVENTS_REF"
+    [ "$scope" = "private" ] && ref="$PRIVATE_REF"
+    if ! apply_events_to_ref "$CTX_REPO" "$CTX_COMMON" "$ref" "$events_file"; then
+        rm -rf "$tmp"
+        exit "$EXIT_PARTIAL"
+    fi
+    local added="$APPLY_ADDED" unchanged="$APPLY_UNCHANGED" changed="$APPLY_CHANGED" events_json
+    events_json=$(jq -s -c '.' "$events_file")
+    local commits_json
+    commits_json=$(jq -R -s -c 'split("\n") | map(select(. != ""))' "$commits_file")
+    rm -rf "$tmp"
+    if [ "$json" = "1" ]; then
+        jq -cn --arg rig "$CTX_RIG" --arg bead "$bead" --arg scope "$scope" \
+            --argjson commits "$commits_json" --argjson events "$events_json" \
+            --argjson added "$added" --argjson unchanged "$unchanged" \
+            --argjson changed "$([ "$changed" = "1" ] && printf true || printf false)" \
+            '{v:1, operation:"register", rig:(if $rig=="" then null else $rig end), bead:$bead, scope:$scope, commits:$commits, events:$events, added:$added, unchanged:$unchanged, changed:$changed}'
+    else
+        printf 'registered bead=%s scope=%s commits=%s added=%s unchanged=%s%s\n' \
+            "$bead" "$scope" "$(printf '%s' "$commits_json" | jq -r 'join(",")')" "$added" "$unchanged" \
+            "$([ "$changed" = "1" ] && printf '' || printf ' (no-op)')"
+    fi
+}
+
+# --- add -------------------------------------------------------------------
+
+cmd_add() {
+    local rig="$PRE_RIG" city="$PRE_CITY" bead="" kind="" key="" text="" have_text=0
+    local scope="public" agent="" session="" formula="" step="" convoy="" supersedes=""
+    local check="" result="" tree="" envref="" runref="" json=0
+    local -a revs
+    revs=()
+    local end_flags=0
+    while [ $# -gt 0 ]; do
+        if [ "$end_flags" = "1" ]; then revs+=("$1"); shift; continue; fi
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --bead) bead="${2:-}"; shift 2 ;;
+            --bead=*) bead="${1#--bead=}"; shift ;;
+            --kind) kind="${2:-}"; shift 2 ;;
+            --kind=*) kind="${1#--kind=}"; shift ;;
+            --key) key="${2:-}"; shift 2 ;;
+            --key=*) key="${1#--key=}"; shift ;;
+            --text) text="${2:-}"; have_text=1; shift 2 ;;
+            --text=*) text="${1#--text=}"; have_text=1; shift ;;
+            --scope) scope="${2:-}"; shift 2 ;;
+            --scope=*) scope="${1#--scope=}"; shift ;;
+            --agent) agent="${2:-}"; shift 2 ;;
+            --agent=*) agent="${1#--agent=}"; shift ;;
+            --session) session="${2:-}"; shift 2 ;;
+            --session=*) session="${1#--session=}"; shift ;;
+            --formula) formula="${2:-}"; shift 2 ;;
+            --formula=*) formula="${1#--formula=}"; shift ;;
+            --step) step="${2:-}"; shift 2 ;;
+            --step=*) step="${1#--step=}"; shift ;;
+            --convoy) convoy="${2:-}"; shift 2 ;;
+            --convoy=*) convoy="${1#--convoy=}"; shift ;;
+            --supersedes) supersedes="${2:-}"; shift 2 ;;
+            --supersedes=*) supersedes="${1#--supersedes=}"; shift ;;
+            --check) check="${2:-}"; shift 2 ;;
+            --check=*) check="${1#--check=}"; shift ;;
+            --result) result="${2:-}"; shift 2 ;;
+            --result=*) result="${1#--result=}"; shift ;;
+            --tree) tree="${2:-}"; shift 2 ;;
+            --tree=*) tree="${1#--tree=}"; shift ;;
+            --env) envref="${2:-}"; shift 2 ;;
+            --env=*) envref="${1#--env=}"; shift ;;
+            --run) runref="${2:-}"; shift 2 ;;
+            --run=*) runref="${1#--run=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/add/help.md" 2>/dev/null || usage; return 0 ;;
+            --) end_flags=1; shift ;;
+            -*) die "add: unknown option: $1" ;;
+            *) revs+=("$1"); shift ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    [ "${#revs[@]}" -eq 1 ] || die "add: exactly one commit revision is required"
+    [ -n "$bead" ] || die "add: --bead is required"
+    [ -n "$key" ] || die "add: --key is required"
+    validate_bead_id "$bead" || exit 2
+    validate_key "$key" || exit 2
+    is_valid_scope "$scope" || die "add: --scope must be public or private"
+    case "$kind" in
+        decision|observation|handoff|review|verification) ;;
+        registration|closure) die "add: kind '$kind' is reserved for internal events" ;;
+        '') die "add: --kind is required" ;;
+        *) die "add: invalid --kind: $kind" ;;
+    esac
+    if [ "$kind" = "verification" ]; then
+        [ -n "$check" ] || die "add: verification requires --check"
+        [ -n "$result" ] || die "add: verification requires --result"
+    fi
+    if [ "$have_text" = "0" ]; then
+        if [ -t 0 ]; then
+            die "add: supply --text or pipe text on stdin"
+        fi
+        text=$(cat)
+    elif [ "$text" = "-" ]; then
+        text=$(cat)
+    fi
+    [ -n "$text" ] || die "add: record text must not be empty"
+    local text_bytes
+    text_bytes=$(printf '%s' "$text" | LC_ALL=C wc -c | tr -d ' ')
+    [ "$text_bytes" -le "$MAX_TEXT_BYTES" ] || die "add: text exceeds $MAX_TEXT_BYTES bytes"
+    resolve_context "$rig" "$city" 0
+    load_config "$CTX_COMMON" || exit 2
+    local rev="${revs[0]}" commit
+    commit=$(resolve_revision "$CTX_REPO" "$rev") || die "add: cannot resolve revision to a commit: $rev"
+
+    # A record must attach to a registered pair in either scope.
+    local tmp registered id at line ref="$EVENTS_REF"
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-add.XXXXXX") || exit 3
+    registered=0
+    local scan_ref scan_commit line2
+    for scan_ref in "$EVENTS_REF" "$PRIVATE_REF"; do
+        if notes_show_note "$CTX_REPO" "$scan_ref" "$commit" > "$tmp/note" 2>/dev/null; then
+            while IFS= read -r line2 || [ -n "$line2" ]; do
+                [ -n "$line2" ] || continue
+                validate_event_line "$line2" || continue
+                if printf '%s' "$line2" | jq -e --arg b "$bead" --arg p "$CFG_PROJECT" --arg s "$CFG_STORE" --arg c "$commit" \
+                    '.kind == "registration" and .bead == $b and .project == $p and .store == $s and .commit == $c' >/dev/null 2>&1; then
+                    registered=1
+                    break
+                fi
+            done < "$tmp/note"
+        fi
+        [ "$registered" = "1" ] && break
+    done
+    if [ "$registered" != "1" ]; then
+        rm -rf "$tmp"
+        die "add: bead/commit pair is not registered; run register first"
+    fi
+    id=$(event_id_for "$CTX_REPO" "$kind" "$scope" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" "$key") || { rm -rf "$tmp"; exit 3; }
+    at=$(now_utc)
+    line=$(jq -cn \
+        --argjson v 1 \
+        --arg id "$id" \
+        --arg kind "$kind" \
+        --arg scope "$scope" \
+        --arg project "$CFG_PROJECT" \
+        --arg store "$CFG_STORE" \
+        --arg bead "$bead" \
+        --arg commit "$commit" \
+        --arg key "$key" \
+        --arg at "$at" \
+        --arg text "$text" \
+        --arg agent "$agent" \
+        --arg session "$session" \
+        --arg formula "$formula" \
+        --arg step "$step" \
+        --arg convoy "$convoy" \
+        --arg supersedes "$supersedes" \
+        --arg check "$check" \
+        --arg result "$result" \
+        --arg tree "$tree" \
+        --arg envref "$envref" \
+        --arg runref "$runref" \
+        '{
+            v: $v, id: $id, kind: $kind, scope: $scope,
+            project: $project, store: $store, bead: $bead,
+            commit: $commit, key: $key, at: $at, text: $text
+        }
+        + (if $agent != "" then {agent: $agent} else {} end)
+        + (if $session != "" then {session: $session} else {} end)
+        + (if $formula != "" then {formula: $formula} else {} end)
+        + (if $step != "" then {step: $step} else {} end)
+        + (if $convoy != "" then {convoy: $convoy} else {} end)
+        + (if $supersedes != "" then {supersedes: $supersedes} else {} end)
+        + (if $check != "" then {check: $check} else {} end)
+        + (if $result != "" then {result: $result} else {} end)
+        + (if $tree != "" then {tree: $tree} else {} end)
+        + (if $envref != "" then {env: $envref} else {} end)
+        + (if $runref != "" then {run: $runref} else {} end)') || { rm -rf "$tmp"; exit 3; }
+    validate_event_line "$line" || { rm -rf "$tmp"; die "add: generated event failed validation (check --tree and field lengths/patterns)"; }
+    printf '%s\n' "$line" > "$tmp/events.jsonl"
+    [ "$scope" = "private" ] && ref="$PRIVATE_REF"
+    if ! apply_events_to_ref "$CTX_REPO" "$CTX_COMMON" "$ref" "$tmp/events.jsonl"; then
+        rm -rf "$tmp"
+        exit "$EXIT_PARTIAL"
+    fi
+    local added="$APPLY_ADDED" unchanged="$APPLY_UNCHANGED" changed="$APPLY_CHANGED"
+    rm -rf "$tmp"
+    if [ "$json" = "1" ]; then
+        jq -cn --arg event "$line" --argjson added "$added" --argjson unchanged "$unchanged" \
+            --argjson changed "$([ "$changed" = "1" ] && printf true || printf false)" \
+            '{v:1, operation:"add", event:($event|fromjson), added:$added, unchanged:$unchanged, changed:$changed}'
+    else
+        printf 'recorded %s bead=%s key=%s scope=%s id=%s%s\n' \
+            "$kind" "$bead" "$key" "$scope" "$id" "$([ "$changed" = "1" ] && printf '' || printf ' (no-op)')"
+    fi
+}
+
+# --- show / bead -----------------------------------------------------------
+
+collect_records_for_commit() {
+    # collect_records_for_commit REPO COMMIT OUT_FILE
+    # Writes canonical valid scope-tagged records attached to COMMIT.
+    local repo="$1" commit="$2" out="$3" ref line
+    : > "$out"
+    for ref in "$EVENTS_REF" "$PRIVATE_REF"; do
+        if ! notes_show_note "$repo" "$ref" "$commit" > "${out}.note" 2>/dev/null; then
+            : > "${out}.note"
+        fi
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            validate_event_line "$line" || { warn "skipping invalid note line for $commit in $ref"; continue; }
+            printf '%s' "$line" | jq -cS --arg c "$commit" 'select(.commit == $c)' >> "$out" 2>/dev/null || true
+        done < "${out}.note"
+    done
+    rm -f "${out}.note"
+    if [ -s "$out" ]; then
+        LC_ALL=C sort -u "$out" -o "$out"
+    fi
+}
+
+cmd_show() {
+    local rig="$PRE_RIG" city="$PRE_CITY" json=0
+    local -a revs
+    revs=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/show/help.md" 2>/dev/null || usage; return 0 ;;
+            -*) die "show: unknown option: $1" ;;
+            *) revs+=("$1"); shift ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    [ "${#revs[@]}" -eq 1 ] || die "show: exactly one commit revision is required"
+    resolve_context "$rig" "$city" 0
+    local commit rev="${revs[0]}"
+    commit=$(resolve_revision "$CTX_REPO" "$rev") || die "show: cannot resolve revision to a commit: $rev"
+    local tmp summary records_json
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-show.XXXXXX") || exit 3
+    collect_records_for_commit "$CTX_REPO" "$commit" "$tmp/records"
+    summary=""
+    if notes_show_note "$CTX_REPO" "$SUMMARY_REF" "$commit" > "$tmp/summary" 2>/dev/null; then
+        summary=$(cat "$tmp/summary")
+    fi
+    records_json=$(jq -s -c '.' "$tmp/records")
+    rm -rf "$tmp"
+    if [ "$json" = "1" ]; then
+        jq -cn --arg commit "$commit" --arg summary "$summary" --argjson records "$records_json" \
+            '{v:1, commit:$commit, summary:(if $summary=="" then null else $summary end), records:$records}'
+    else
+        printf 'commit %s\n' "$commit"
+        if [ -n "$summary" ]; then
+            printf '%s\n\n' "$summary"
+        fi
+        if [ "$records_json" = "[]" ]; then
+            printf 'no notes\n'
+        else
+            printf '%s' "$records_json" | jq -r '.[] |
+                "\(.scope) \(.kind) bead=\(.bead) key=\(.key) at=\(.at) id=\(.id)"
+                + (if .agent then " agent=\(.agent)" else "" end)
+                + (if .session then " session=\(.session)" else "" end)
+                + (if .supersedes then " supersedes=\(.supersedes)" else "" end)
+                + "\n  " + ((.text // "") | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | gsub(" +"; " "))'
+        fi
+    fi
+}
+
+cmd_bead() {
+    local rig="$PRE_RIG" city="$PRE_CITY" json=0 bead=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/bead/help.md" 2>/dev/null || usage; return 0 ;;
+            -*) die "bead: unknown option: $1" ;;
+            *) [ -z "$bead" ] || die "bead: exactly one bead id is required"; bead="$1"; shift ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    [ -n "$bead" ] || die "bead: bead id is required"
+    validate_bead_id "$bead" || exit 2
+    resolve_context "$rig" "$city" 0
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-beadscan.XXXXXX") || exit 3
+    : > "$tmp/records"
+    local ref commits commit note line
+    for ref in "$EVENTS_REF" "$PRIVATE_REF"; do
+        commits=$(notes_list_commits "$CTX_REPO" "$ref")
+        while IFS= read -r commit || [ -n "$commit" ]; do
+            [ -n "$commit" ] || continue
+            notes_show_note "$CTX_REPO" "$ref" "$commit" > "$tmp/note" 2>/dev/null || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                validate_event_line "$line" || continue
+                printf '%s' "$line" | jq -cS --arg b "$bead" 'select(.bead == $b)' >> "$tmp/records" 2>/dev/null || true
+            done < "$tmp/note"
+        done <<EOF
+$commits
+EOF
+    done
+    if [ -s "$tmp/records" ]; then
+        LC_ALL=C sort -u "$tmp/records" -o "$tmp/records"
+    fi
+    local records_json
+    records_json=$(jq -s -c 'sort_by(.at, .id)' "$tmp/records")
+    rm -rf "$tmp"
+    if [ "$json" = "1" ]; then
+        jq -cn --arg bead "$bead" --argjson records "$records_json" \
+            '{v:1, bead:$bead, records:$records}'
+    else
+        if [ "$records_json" = "[]" ]; then
+            printf 'no notes for bead %s\n' "$bead"
+        else
+            printf '%s' "$records_json" | jq -r --arg bead "$bead" '"bead \($bead)", (.[] |
+                "\(.commit[0:12]) \(.scope) \(.kind) key=\(.key) at=\(.at) id=\(.id)\n  "
+                + ((.text // "") | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | gsub(" +"; " ")) )'
+        fi
+    fi
+}
+
+# --- context ---------------------------------------------------------------
+
+cmd_context() {
+    local rig="$PRE_RIG" city="$PRE_CITY" json=0 include_private=0
+    local limit=10 max_bytes=8192 path=""
+    local end_flags=0
+    while [ $# -gt 0 ]; do
+        if [ "$end_flags" = "1" ]; then
+            [ -z "$path" ] || die "context: exactly one path is required"
+            path="$1"; shift; continue
+        fi
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --limit) limit="${2:-}"; shift 2 ;;
+            --limit=*) limit="${1#--limit=}"; shift ;;
+            --max-bytes) max_bytes="${2:-}"; shift 2 ;;
+            --max-bytes=*) max_bytes="${1#--max-bytes=}"; shift ;;
+            --json) json=1; shift ;;
+            --include-private) include_private=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/context/help.md" 2>/dev/null || usage; return 0 ;;
+            --) end_flags=1; shift ;;
+            -*) die "context: unknown option: $1 (use -- before paths starting with -)" ;;
+            *) [ -z "$path" ] || die "context: exactly one path is required"; path="$1"; shift ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    [ -n "$path" ] || die "context: a literal path is required (use -- before the path)"
+    case "$limit" in ''|*[!0-9]*) die "context: --limit must be a positive integer" ;; esac
+    [ "$limit" -ge 1 ] && [ "$limit" -le 1000 ] || die "context: --limit must be between 1 and 1000"
+    case "$max_bytes" in ''|*[!0-9]*) die "context: --max-bytes must be an integer" ;; esac
+    [ "$max_bytes" -ge 128 ] || die "context: --max-bytes must be at least 128"
+    resolve_context "$rig" "$city" 0
+
+    local max_commits=$((limit * 10 + 50))
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-context.XXXXXX") || exit 3
+    GIT_LITERAL_PATHSPECS=1 git -C "$CTX_REPO" log --format=%H --max-count=$((max_commits + 1)) -- "$path" > "$tmp/commits" 2>"$tmp/logerr" || {
+        err "context: git log failed: $(head -c 300 "$tmp/logerr" | tr '\n' ' ')"
+        rm -rf "$tmp"
+        exit "$EXIT_DEP"
+    }
+    local total_commits truncated=0
+    total_commits=$(lines_count "$tmp/commits")
+    if [ "$total_commits" -gt "$max_commits" ]; then
+        truncated=1
+        head -n "$max_commits" "$tmp/commits" > "$tmp/commits.cut"
+        mv "$tmp/commits.cut" "$tmp/commits"
+        total_commits="$max_commits"
+    fi
+    : > "$tmp/records"
+    local seen="$tmp/seen"
+    : > "$seen"
+    local commit note line id refs
+    local -a ref_list
+    ref_list=("$EVENTS_REF")
+    [ "$include_private" = "1" ] && ref_list+=("$PRIVATE_REF")
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        : > "$tmp/commit_records"
+        for refs in "${ref_list[@]}"; do
+            notes_show_note "$CTX_REPO" "$refs" "$commit" > "$tmp/note" 2>/dev/null || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                validate_event_line "$line" || continue
+                printf '%s' "$line" | jq -cS --arg c "$commit" 'select(.commit == $c)' >> "$tmp/commit_records" 2>/dev/null || true
+            done < "$tmp/note"
+        done
+        if [ -s "$tmp/commit_records" ]; then
+            jq -s -c 'unique_by(.id) | sort_by(.id) | .[]' "$tmp/commit_records" > "$tmp/commit_sorted"
+            mv "$tmp/commit_sorted" "$tmp/commit_records"
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                id=$(printf '%s' "$line" | jq -r '.id')
+                if grep -Fxq -- "$id" "$seen" 2>/dev/null; then
+                    continue
+                fi
+                printf '%s\n' "$id" >> "$seen"
+                printf '%s\n' "$line" >> "$tmp/records"
+            done < "$tmp/commit_records"
+        fi
+    done < "$tmp/commits"
+    local total_records
+    total_records=$(lines_count "$tmp/records")
+    if [ "$total_records" -gt "$limit" ]; then
+        truncated=1
+        head -n "$limit" "$tmp/records" > "$tmp/records.cut"
+        mv "$tmp/records.cut" "$tmp/records"
+    fi
+
+    if [ "$json" = "1" ]; then
+        local n=$limit path_disp="$path" json_out bytes
+        local path_len=${#path_disp}
+        if [ "$path_len" -gt 256 ]; then path_disp="${path_disp:0:256}"; fi
+        while :; do
+            json_out=$(jq -cn \
+                --arg path "$path_disp" \
+                --argjson truncated "$([ "$truncated" = "1" ] && printf true || printf false)" \
+                --argjson examined "$total_commits" \
+                --argjson limit "$n" \
+                --slurpfile all "$tmp/records" \
+                '{v:1, path:$path, records:($all[0:($limit)]), truncated:$truncated, commits_examined:$examined}')
+            bytes=$(printf '%s' "$json_out" | LC_ALL=C wc -c | tr -d ' ')
+            if [ "$bytes" -le "$max_bytes" ]; then
+                break
+            fi
+            if [ "$n" -gt 0 ]; then
+                n=$((n - 1))
+                truncated=1
+                continue
+            fi
+            if [ "${#path_disp}" -gt 1 ]; then
+                path_disp="${path_disp:0:${#path_disp}-1}"
+                truncated=1
+                continue
+            fi
+            break
+        done
+        printf '%s\n' "$json_out"
+    else
+        local out="$tmp/out" current_bytes=0 line_bytes line_text short_commit sanitized
+        : > "$out"
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            short_commit=$(printf '%s' "$line" | jq -r '.commit[0:12]')
+            sanitized=$(printf '%s' "$line" | jq -r '((.text // "") | gsub("[\u0000-\u001f\u007f-\u009f]"; " ") | gsub(" +"; " "))')
+            line_text=$(printf '%s' "$line" | jq -r '
+                "\(.commit[0:12]) [\(.kind)] bead=\(.bead) key=\(.key) id=\(.id)\n  "')
+            line_text="${line_text}${sanitized}"$'\n'
+            line_bytes=$(printf '%s' "$line_text" | LC_ALL=C wc -c | tr -d ' ')
+            # Reserve room for a truncation marker on lines after the first.
+            if [ $((current_bytes + line_bytes + 40)) -gt "$max_bytes" ] && [ "$current_bytes" -gt 0 ]; then
+                truncated=1
+                break
+            fi
+            if [ "$line_bytes" -gt "$max_bytes" ]; then
+                # Truncate this individual line to the remaining budget.
+                local avail=$((max_bytes - current_bytes))
+                [ "$avail" -gt 40 ] || break
+                line_text="${line_text:0:$((avail - 20))}"
+                truncated=1
+            fi
+            printf '%s' "$line_text" >> "$out"
+            current_bytes=$((current_bytes + $(printf '%s' "$line_text" | LC_ALL=C wc -c | tr -d ' ')))
+            [ "$truncated" = "1" ] && break
+        done < "$tmp/records"
+        if [ "$truncated" = "1" ] && [ "$total_records" -gt 0 ]; then
+            local remaining=$((total_records - $(grep -c '^  ' "$out" 2>/dev/null || printf 0)))
+            [ "$remaining" -gt 0 ] || remaining=1
+            local marker
+            marker=$(printf '... truncated (%s more record(s))\n' "$remaining")
+            if [ $((current_bytes + $(printf '%s' "$marker" | LC_ALL=C wc -c | tr -d ' '))) -le "$max_bytes" ]; then
+                printf '%s' "$marker" >> "$out"
+            fi
+        fi
+        cat "$out"
+    fi
+    rm -rf "$tmp"
+}
+
+# --- reconcile -------------------------------------------------------------
+
+REC_EXAMINED=0
+REC_ADDED=0
+REC_UNCHANGED=0
+REC_UNRESOLVED=0
+REC_FAILED=0
+
+reconcile_repo_once() {
+    # reconcile_repo_once BEAD_FILTER DRY_RUN LIMIT DIAG_FILE [ALLOW_UNINITIALIZED]
+    # Uses CTX_* globals. Sets REC_* counters; appends diagnostics to DIAG_FILE.
+    local bead_filter="$1" dry_run="$2" limit="$3" diag="$4" allow_uninit="${5:-0}"
+    REC_EXAMINED=0
+    REC_ADDED=0
+    REC_UNCHANGED=0
+    REC_UNRESOLVED=0
+    REC_FAILED=0
+    if [ ! -f "$CTX_CONFIG" ]; then
+        if [ "$allow_uninit" = "1" ]; then
+            return 11
+        fi
+        printf 'git-notes not initialized for rig %s\n' "${CTX_RIG:-$CTX_REPO}" >> "$diag"
+        REC_FAILED=1
+        return 1
+    fi
+    if ! load_config "$CTX_COMMON"; then
+        printf 'invalid config for rig %s\n' "${CTX_RIG:-$CTX_REPO}" >> "$diag"
+        REC_FAILED=1
+        return 1
+    fi
+    local tmp
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-reconcile.XXXXXX") || { REC_FAILED=1; return 1; }
+    local ref commits commit note line
+    : > "$tmp/pairs.raw"
+    : > "$tmp/mismatch"
+    for ref in "$EVENTS_REF" "$PRIVATE_REF"; do
+        commits=$(notes_list_commits "$CTX_REPO" "$ref")
+        while IFS= read -r commit || [ -n "$commit" ]; do
+            [ -n "$commit" ] || continue
+            notes_show_note "$CTX_REPO" "$ref" "$commit" > "$tmp/note" 2>/dev/null || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                validate_event_line "$line" || continue
+                if printf '%s' "$line" | jq -e '.kind == "registration"' >/dev/null 2>&1; then
+                    local p s b c sc
+                    p=$(printf '%s' "$line" | jq -r '.project')
+                    s=$(printf '%s' "$line" | jq -r '.store')
+                    b=$(printf '%s' "$line" | jq -r '.bead')
+                    c=$(printf '%s' "$line" | jq -r '.commit')
+                    sc=$(printf '%s' "$line" | jq -r '.scope')
+                    if [ "$p" != "$CFG_PROJECT" ] || [ "$s" != "$CFG_STORE" ]; then
+                        printf 'unresolved mapping: event %s for bead %s has project=%s store=%s, local identity is project=%s store=%s\n' \
+                            "$(printf '%s' "$line" | jq -r '.id')" "$b" "$p" "$s" "$CFG_PROJECT" "$CFG_STORE" >> "$tmp/mismatch"
+                        continue
+                    fi
+                    printf '%s\t%s\t%s\n' "$b" "$c" "$sc" >> "$tmp/pairs.raw"
+                fi
+            done < "$tmp/note"
+        done <<EOF
+$commits
+EOF
+    done
+    REC_UNRESOLVED=$((REC_UNRESOLVED + $(lines_count "$tmp/mismatch")))
+    if [ -s "$tmp/mismatch" ]; then
+        cat "$tmp/mismatch" >> "$diag"
+    fi
+    : > "$tmp/pairs"
+    if [ -s "$tmp/pairs.raw" ]; then
+        LC_ALL=C sort -t $'\t' -k1,1 -k2,2 -k3,3 "$tmp/pairs.raw" > "$tmp/pairs.sorted"
+        awk -F'\t' '{ key=$1 FS $2; if (key in seen) { out[key]=$0 } else { order[++n]=key; seen[key]=1; out[key]=$0 } } END { for (i=1; i<=n; i++) print out[order[i]] }' "$tmp/pairs.sorted" > "$tmp/pairs"
+    fi
+    if [ -n "$bead_filter" ]; then
+        awk -F'\t' -v b="$bead_filter" '$1 == b' "$tmp/pairs" > "$tmp/pairs.filtered"
+        mv "$tmp/pairs.filtered" "$tmp/pairs"
+    fi
+    local total_pairs
+    total_pairs=$(lines_count "$tmp/pairs")
+    if [ "$total_pairs" -eq 0 ]; then
+        rm -rf "$tmp"
+        return 0
+    fi
+
+    # Select a bounded fair slice starting after the disposable cursor.
+    local cursor_file="$CTX_COMMON/gascity-notes/reconcile-cursor.json" cursor=""
+    if [ -f "$cursor_file" ]; then
+        cursor=$(jq -r '.after // ""' "$cursor_file" 2>/dev/null || true)
+    fi
+    if [ "$limit" -gt 0 ]; then
+        awk -F'\t' -v cur="$cursor" -v lim="$limit" '
+            { lines[++n]=$0; key=$1 "|" $2 }
+            END {
+                start=1
+                if (cur != "") {
+                    for (i=1; i<=n; i++) {
+                        split(lines[i], a, "\t"); k=a[1] "|" a[2]
+                        if (k > cur) { start=i; break }
+                        if (i==n) start=1
+                    }
+                }
+                count=0
+                for (off=0; off<n && count<lim; off++) {
+                    i=start+off; if (i>n) i=i-n
+                    print lines[i]; count++
+                }
+            }
+        ' "$tmp/pairs" > "$tmp/selected"
+    else
+        cp "$tmp/pairs" "$tmp/selected"
+    fi
+    local selected_count
+    selected_count=$(lines_count "$tmp/selected")
+    : > "$tmp/pending_public"
+    : > "$tmp/pending_private"
+    : > "$tmp/diag.repo"
+    # One authoritative bead-list read per repo/pass; pair lookups are local.
+    if ! bead_query_list > "$tmp/beads.json"; then
+        REC_FAILED=$((REC_FAILED + 1))
+        printf 'bead store unavailable for %s pairs: %s\n' "$selected_count" "$BEAD_ERR" >> "$tmp/diag.repo"
+        sed "s/^/rig ${CTX_RIG:-$(basename "$CTX_REPO")}: /" "$tmp/diag.repo" >> "$diag"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    local bead commit scope key status closed_at at event existing target_ref pending_file
+    while IFS=$'\t' read -r bead commit scope; do
+        [ -n "$bead" ] || continue
+        REC_EXAMINED=$((REC_EXAMINED + 1))
+        BEAD_JSON=$(jq -c --arg id "$bead" 'first(.[] | select(.id == $id)) // empty' "$tmp/beads.json" 2>/dev/null)
+        if [ -z "$BEAD_JSON" ]; then
+            REC_UNRESOLVED=$((REC_UNRESOLVED + 1))
+            printf 'unresolved bead %s (commit %s): bead not found\n' "$bead" "$commit" >> "$tmp/diag.repo"
+            continue
+        fi
+        status=$(printf '%s' "$BEAD_JSON" | jq -r '.status // ""' 2>/dev/null || true)
+        if [ "$status" != "closed" ]; then
+            REC_UNCHANGED=$((REC_UNCHANGED + 1))
+            continue
+        fi
+        closed_at=$(printf '%s' "$BEAD_JSON" | jq -r '.closed_at // ""' 2>/dev/null || true)
+        at=$(now_utc)
+        event=$(build_closure_event "$CTX_REPO" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" "$scope" "$at" "$closed_at") || {
+            REC_FAILED=$((REC_FAILED + 1))
+            printf 'failed to build closure event for bead %s\n' "$bead" >> "$tmp/diag.repo"
+            continue
+        }
+        validate_event_line "$event" || {
+            REC_FAILED=$((REC_FAILED + 1))
+            printf 'invalid closure event for bead %s (closed_at=%s)\n' "$bead" "$closed_at" >> "$tmp/diag.repo"
+            continue
+        }
+        local event_id
+        event_id=$(printf '%s' "$event" | jq -r '.id')
+        target_ref="$EVENTS_REF"
+        pending_file="$tmp/pending_public"
+        [ "$scope" = "private" ] && { target_ref="$PRIVATE_REF"; pending_file="$tmp/pending_private"; }
+        existing=""
+        if notes_show_note "$CTX_REPO" "$target_ref" "$commit" > "$tmp/cur_note" 2>/dev/null; then
+            existing=$(event_line_by_id "$tmp/cur_note" "$event_id" || true)
+        fi
+        if [ -n "$existing" ]; then
+            if [ "$(event_content_without_at "$existing")" = "$(event_content_without_at "$event")" ]; then
+                REC_UNCHANGED=$((REC_UNCHANGED + 1))
+            else
+                record_conflict "$CTX_COMMON" "$event_id" "$existing" "$event" || true
+                REC_FAILED=$((REC_FAILED + 1))
+                printf 'conflicting closure event %s for bead %s\n' "$event_id" "$bead" >> "$tmp/diag.repo"
+            fi
+            continue
+        fi
+        printf '%s\n' "$event" >> "$pending_file"
+        REC_ADDED=$((REC_ADDED + 1))
+    done < "$tmp/selected"
+
+    if [ "$dry_run" != "1" ]; then
+        local pending_public_count pending_private_count
+        pending_public_count=$(lines_count "$tmp/pending_public")
+        pending_private_count=$(lines_count "$tmp/pending_private")
+        if [ "$pending_public_count" -gt 0 ]; then
+            if ! apply_events_to_ref "$CTX_REPO" "$CTX_COMMON" "$EVENTS_REF" "$tmp/pending_public"; then
+                REC_ADDED=$((REC_ADDED - pending_public_count))
+                REC_FAILED=$((REC_FAILED + pending_public_count))
+                printf 'failed to write %s closure observation(s) to public events\n' "$pending_public_count" >> "$tmp/diag.repo"
+            fi
+        fi
+        if [ "$pending_private_count" -gt 0 ]; then
+            if ! apply_events_to_ref "$CTX_REPO" "$CTX_COMMON" "$PRIVATE_REF" "$tmp/pending_private"; then
+                REC_ADDED=$((REC_ADDED - pending_private_count))
+                REC_FAILED=$((REC_FAILED + pending_private_count))
+                printf 'failed to write %s closure observation(s) to private notes\n' "$pending_private_count" >> "$tmp/diag.repo"
+            fi
+        fi
+        # Update disposable cursor; full passes clear it so coverage is fair
+        # even after local cache loss.
+        mkdir -p "$CTX_COMMON/gascity-notes" 2>/dev/null || true
+        if [ "$limit" -gt 0 ] && [ "$selected_count" -eq "$limit" ] && [ "$total_pairs" -gt "$limit" ]; then
+            local last_key
+            last_key=$(tail -n 1 "$tmp/selected" | awk -F'\t' '{print $1 "|" $2}')
+            local ctmp
+            ctmp=$(mktemp "${TMPDIR:-/tmp}/git-notes-cursor.XXXXXX") || true
+            if [ -n "${ctmp:-}" ]; then
+                jq -cn --arg after "$last_key" '{v:1,after:$after}' > "$ctmp" && mv "$ctmp" "$cursor_file" || rm -f "$ctmp"
+            fi
+        else
+            rm -f "$cursor_file"
+        fi
+    fi
+    if [ -s "$tmp/diag.repo" ]; then
+        sed "s/^/rig ${CTX_RIG:-$(basename "$CTX_REPO")}: /" "$tmp/diag.repo" >> "$diag"
+    fi
+    rm -rf "$tmp"
+    if [ "$REC_FAILED" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+cmd_reconcile() {
+    local rig="$PRE_RIG" city="$PRE_CITY" bead="" dry_run=0 limit=200 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --bead) bead="${2:-}"; shift 2 ;;
+            --bead=*) bead="${1#--bead=}"; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            --limit) limit="${2:-}"; shift 2 ;;
+            --limit=*) limit="${1#--limit=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/reconcile/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "reconcile: unknown argument: $1" ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    case "$limit" in ''|*[!0-9]*) die "reconcile: --limit must be a non-negative integer" ;; esac
+    if [ -n "$bead" ]; then validate_bead_id "$bead" || exit 2; fi
+
+    local tmp diag summary_file
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-reconcile-all.XXXXXX") || exit 3
+    diag="$tmp/diag"
+    summary_file="$tmp/summary"
+    : > "$diag"
+    : > "$summary_file"
+    local overall=0
+
+    local city_resolved=""
+    if [ -n "$city" ]; then
+        city_resolved="$city"
+    elif [ -n "${GC_CITY_PATH:-}" ]; then
+        city_resolved="$GC_CITY_PATH"
+    elif [ -n "${GC_CITY:-}" ]; then
+        city_resolved="$GC_CITY"
+    fi
+    load_city_rigs "$city_resolved"
+    local -a target_rigs
+    target_rigs=()
+
+    if [ -n "$rig" ]; then
+        resolve_context "$rig" "$city_resolved" 0
+        reconcile_repo_once "$bead" "$dry_run" "$limit" "$diag" 0 || overall=1
+        jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+            --argjson e "$REC_EXAMINED" --argjson a "$REC_ADDED" \
+            --argjson u "$REC_UNCHANGED" --argjson un "$REC_UNRESOLVED" --argjson f "$REC_FAILED" \
+            '{rig:(if $rig=="" then null else $rig end), repository:$repo, examined:$e, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary_file"
+    elif [ -n "$bead" ]; then
+        # Resolve the rig for this bead without crossing stores.
+        local chosen="" have_ctx=0
+        if git rev-parse --show-toplevel >/dev/null 2>&1; then
+            resolve_context "" "$city_resolved" 0
+            chosen="$CTX_RIG"
+            have_ctx=1
+        fi
+        if [ -z "$chosen" ] && [ -n "$city_resolved" ] && [ -n "$CITY_RIGS_JSON" ]; then
+            local prefix="${bead%%-*}" matches
+            if [ "$prefix" = "$bead" ]; then prefix=""; fi
+            matches=$(printf '%s' "$CITY_RIGS_JSON" | jq -r --arg p "$prefix" \
+                '(.rigs // [])[] | select(.hq != true and .suspended != true and ($p == "" or .prefix == $p)) | .name' 2>/dev/null)
+            local mcount
+            mcount=$(printf '%s\n' "$matches" | grep -c . || true)
+            if [ "$mcount" -eq 1 ]; then
+                chosen="$matches"
+            else
+                rm -rf "$tmp"
+                die "reconcile: --bead $bead is ambiguous across rigs; pass --rig <name>"
+            fi
+        elif [ -z "$chosen" ] && [ -n "$city_resolved" ] && [ -n "$CITY_RIGS_JSON" ]; then
+            local all_count
+            all_count=$(printf '%s' "$CITY_RIGS_JSON" | jq -r '[(.rigs // [])[] | select(.hq != true and .suspended != true)] | length' 2>/dev/null || printf 0)
+            if [ "$all_count" -eq 1 ]; then
+                chosen=$(printf '%s' "$CITY_RIGS_JSON" | jq -r '(.rigs // [])[] | select(.hq != true and .suspended != true) | .name' | head -n 1)
+            fi
+        fi
+        if [ -z "$chosen" ]; then
+            if [ "$have_ctx" = "0" ]; then
+                rm -rf "$tmp"
+                die "reconcile: --bead $bead is ambiguous or no rig is available; pass --rig <name>"
+            fi
+        elif [ "$have_ctx" = "0" ] || [ "${CTX_RIG:-}" != "$chosen" ]; then
+            resolve_context "$chosen" "$city_resolved" 1
+        fi
+        reconcile_repo_once "$bead" "$dry_run" "$limit" "$diag" 0 || overall=1
+        jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+            --argjson e "$REC_EXAMINED" --argjson a "$REC_ADDED" \
+            --argjson u "$REC_UNCHANGED" --argjson un "$REC_UNRESOLVED" --argjson f "$REC_FAILED" \
+            '{rig:(if $rig=="" then null else $rig end), repository:$repo, examined:$e, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary_file"
+    else
+        if [ -n "$city_resolved" ] && [ -n "$CITY_RIGS_JSON" ]; then
+            target_rigs=($(printf '%s' "$CITY_RIGS_JSON" | jq -r '(.rigs // [])[] | select(.hq != true and .suspended != true) | .name' 2>/dev/null))
+            if [ "${#target_rigs[@]}" -eq 0 ]; then
+                # No enabled rigs: reconcile the current repository only.
+                resolve_context "" "$city_resolved" 0
+                reconcile_repo_once "" "$dry_run" "$limit" "$diag" 1 || overall=1
+                jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                    --argjson e "$REC_EXAMINED" --argjson a "$REC_ADDED" \
+                    --argjson u "$REC_UNCHANGED" --argjson un "$REC_UNRESOLVED" --argjson f "$REC_FAILED" \
+                    '{rig:(if $rig=="" then null else $rig end), repository:$repo, examined:$e, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary_file"
+            else
+                local r rrc
+                for r in "${target_rigs[@]}"; do
+                    if ! resolve_repo_context "$r" "$city_resolved" 1; then
+                        overall=1
+                        continue
+                    fi
+                    reconcile_repo_once "" "$dry_run" "$limit" "$diag" 1
+                    rrc=$?
+                    if [ "$rrc" = "11" ]; then
+                        jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                            '{rig:(if $rig=="" then null else $rig end), repository:$repo, skipped:"not initialized"}' >> "$summary_file"
+                        continue
+                    fi
+                    [ "$rrc" = "0" ] || overall=1
+                    jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                        --argjson e "$REC_EXAMINED" --argjson a "$REC_ADDED" \
+                        --argjson u "$REC_UNCHANGED" --argjson un "$REC_UNRESOLVED" --argjson f "$REC_FAILED" \
+                        '{rig:(if $rig=="" then null else $rig end), repository:$repo, examined:$e, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary_file"
+                done
+            fi
+        else
+            resolve_context "" "$city_resolved" 0
+            reconcile_repo_once "" "$dry_run" "$limit" "$diag" 1
+            [ "$?" = "0" ] || overall=1
+            jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                --argjson e "$REC_EXAMINED" --argjson a "$REC_ADDED" \
+                --argjson u "$REC_UNCHANGED" --argjson un "$REC_UNRESOLVED" --argjson f "$REC_FAILED" \
+                '{rig:(if $rig=="" then null else $rig end), repository:$repo, examined:$e, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary_file"
+        fi
+    fi
+
+    if [ "$json" = "1" ]; then
+        jq -s --argjson dry "$([ "$dry_run" = "1" ] && printf true || printf false)" '
+            {
+                v: 1, operation: "reconcile", dry_run: $dry,
+                examined: (map(.examined // 0) | add // 0),
+                added: (map(.added // 0) | add // 0),
+                unchanged: (map(.unchanged // 0) | add // 0),
+                unresolved: (map(.unresolved // 0) | add // 0),
+                failed: (map(.failed // 0) | add // 0),
+                rigs: .
+            }' "$summary_file"
+        if [ -s "$diag" ]; then
+            while IFS= read -r line; do warn "$line"; done < "$diag"
+        fi
+    else
+        jq -r '
+            (if .skipped then "rig \(.rig // .repository): skipped (\(.skipped))"
+             else "rig \(.rig // .repository): examined=\(.examined) added=\(.added) unchanged=\(.unchanged) unresolved=\(.unresolved) failed=\(.failed)"
+             end)' "$summary_file"
+        if [ -s "$diag" ]; then
+            while IFS= read -r line; do warn "$line"; done < "$diag"
+        fi
+    fi
+    rm -rf "$tmp"
+    if [ "$overall" -ne 0 ]; then exit "$EXIT_PARTIAL"; fi
+}
+
+# --- rebuild ---------------------------------------------------------------
+
+cmd_rebuild() {
+    local rig="$PRE_RIG" city="$PRE_CITY" apply=0 dry_run=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --apply) apply=1; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/rebuild/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "rebuild: unknown argument: $1" ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    if [ "$apply" = "1" ] && [ "$dry_run" = "1" ]; then die "rebuild: --apply and --dry-run are mutually exclusive"; fi
+    resolve_context "$rig" "$city" 0
+    local preview=1
+    [ "$apply" = "1" ] && preview=0
+    rebuild_summary_ref "$CTX_REPO" "$CTX_COMMON" "$preview" || exit "$EXIT_PARTIAL"
+    if [ "$apply" = "1" ]; then
+        rm -f "$CTX_COMMON/gascity-notes/reconcile-cursor.json" "$CTX_COMMON/gascity-notes/index.jsonl" 2>/dev/null || true
+        # Clean only pack-owned temporary refs.
+        local tref
+        while IFS= read -r tref || [ -n "$tref" ]; do
+            [ -n "$tref" ] || continue
+            git -C "$CTX_REPO" update-ref -d "$tref" 2>/dev/null || true
+        done <<EOF
+$(git -C "$CTX_REPO" for-each-ref --format='%(refname)' "$TMP_REF_ROOT" 2>/dev/null)
+EOF
+    fi
+    if [ "$json" = "1" ]; then
+        jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+            --argjson dry "$([ "$preview" = "1" ] && printf true || printf false)" \
+            --argjson commits "$REBUILD_COMMITS" --argjson events "$REBUILD_EVENTS" \
+            --argjson invalid "$REBUILD_INVALID" \
+            --argjson changed "$([ "$REBUILD_CHANGED" = "1" ] && printf true || printf false)" \
+            '{v:1, operation:"rebuild", rig:(if $rig=="" then null else $rig end), repository:$repo, dry_run:$dry, commits:$commits, events:$events, invalid:$invalid, changed:$changed}'
+    else
+        printf 'rebuild repository=%s commits=%s events=%s invalid=%s changed=%s%s\n' \
+            "$CTX_REPO" "$REBUILD_COMMITS" "$REBUILD_EVENTS" "$REBUILD_INVALID" \
+            "$([ "$REBUILD_CHANGED" = "1" ] && printf yes || printf no)" \
+            "$([ "$preview" = "1" ] && printf ' (dry-run)' || printf '')"
+    fi
+    [ "$REBUILD_INVALID" -eq 0 ] || exit "$EXIT_PARTIAL"
+}
+
+# --- sync ------------------------------------------------------------------
+
+SYNC_TMP_REFS=""
+cleanup_sync_tmp_refs() {
+    local tref repo="${SYNC_REPO:-}"
+    for tref in $SYNC_TMP_REFS; do
+        [ -n "$repo" ] || continue
+        git -C "$repo" update-ref -d "$tref" 2>/dev/null || true
+    done
+    SYNC_TMP_REFS=""
+}
+
+dump_validated_events_from_ref() {
+    # dump_validated_events_from_ref REPO REF OUT_DIR PROJECT STORE
+    # Writes OUT_DIR/<commit> files of canonical public events. Returns non-zero
+    # on malformed JSON, unknown version/field, bad identity, scope mismatch,
+    # missing commit object, or project/store mismatch.
+    local repo="$1" ref="$2" out="$3" project="$4" store="$5"
+    mkdir -p "$out" || return 1
+    local commits commit note line canon id evcommit evscope evproject evstore
+    commits=$(notes_list_commits "$repo" "$ref")
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        notes_show_note "$repo" "$ref" "$commit" > "$out/.note" 2>/dev/null || { err "cannot read note for $commit from $ref"; return 1; }
+        : > "$out/$commit"
+        while IFS= read -r line || [ -n "$line" ]; do
+            [ -n "$line" ] || continue
+            if ! validate_event_line "$line"; then
+                err "invalid event record in $ref for commit $commit"
+                return 1
+            fi
+            canon=$(canonical_event_line "$line")
+            id=$(printf '%s' "$canon" | jq -r '.id')
+            evcommit=$(printf '%s' "$canon" | jq -r '.commit')
+            evscope=$(printf '%s' "$canon" | jq -r '.scope')
+            evproject=$(printf '%s' "$canon" | jq -r '.project')
+            evstore=$(printf '%s' "$canon" | jq -r '.store')
+            [ "$evcommit" = "$commit" ] || { err "event $id is attached to $commit but names commit $evcommit"; return 1; }
+            [ "$evscope" = "public" ] || { err "event $id in shareable ref has scope=$evscope"; return 1; }
+            [ "$evproject" = "$project" ] && [ "$evstore" = "$store" ] || {
+                err "event $id identity project=$evproject store=$evstore does not match local project=$project store=$store"
+                return 1
+            }
+            is_full_object_id "$evcommit" || { err "event $id has malformed commit"; return 1; }
+            git -C "$repo" cat-file -e "$evcommit^{commit}" 2>/dev/null || {
+                err "event $id references commit object not available locally: $evcommit"
+                return 1
+            }
+            verify_event_identity "$repo" "$canon" || { err "event $id does not match its identity tuple"; return 1; }
+            printf '%s\n' "$canon" >> "$out/$commit"
+        done < "$out/.note"
+        if [ -s "$out/$commit" ]; then
+            LC_ALL=C sort -u "$out/$commit" -o "$out/$commit"
+        else
+            rm -f "$out/$commit"
+        fi
+    done <<EOF
+$commits
+EOF
+    rm -f "$out/.note"
+    return 0
+}
+
+sync_attempt() {
+    # sync_attempt REPO COMMON REMOTE PROJECT STORE DRY_RUN
+    local repo="$1" common="$2" remote="$3" project="$4" store="$5" dry_run="$6"
+    local tmp fetch_ref remote_commit ls_out attempt_rc=0
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-sync.XXXXXX") || return 1
+    fetch_ref="$TMP_REF_ROOT/fetch-$$-$(date +%s)"
+    SYNC_REPO="$repo"
+
+    # Distinguish a missing remote ref from a transport/permission error.
+    if ! ls_out=$(git -C "$repo" ls-remote --refs "$remote" "$EVENTS_REF" 2> "$tmp/ls.err"); then
+        err "sync: cannot reach remote '$remote': $(head -c 300 "$tmp/ls.err" | tr '\n' ' ')"
+        rm -rf "$tmp"
+        return 3
+    fi
+    remote_commit=""
+    if [ -z "$ls_out" ]; then
+        local remote_url
+        remote_url=$(git -C "$repo" remote get-url "$remote" 2>/dev/null || true)
+        if ! git -C "$repo" ls-remote "$remote" HEAD >/dev/null 2>&1; then
+            # Empty repo or unreachable after ls-remote worked: treat as first publication.
+            :
+        fi
+        # A missing exact ref is first publication.
+        :
+    else
+        if ! git -C "$repo" fetch --no-tags --no-write-fetch-head "$remote" "$EVENTS_REF:$fetch_ref" > "$tmp/fetch.out" 2> "$tmp/fetch.err"; then
+            err "sync: cannot fetch $EVENTS_REF from '$remote': $(head -c 300 "$tmp/fetch.err" | tr '\n' ' ')"
+            rm -rf "$tmp"
+            return 3
+        fi
+        SYNC_TMP_REFS="$fetch_ref $SYNC_TMP_REFS"
+        remote_commit=$(git -C "$repo" rev-parse --verify --quiet "$fetch_ref^{commit}" 2>/dev/null || true)
+        [ -n "$remote_commit" ] || { err "sync: fetched $EVENTS_REF is not a notes commit"; cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+    fi
+
+    local local_commit
+    local_commit=$(ref_commit_checked "$repo" "$EVENTS_REF") || { err "incompatible local events ref"; cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+
+    local local_dir="$tmp/local" remote_dir="$tmp/remote" merged_dir="$tmp/merged"
+    mkdir -p "$local_dir" "$remote_dir" "$merged_dir/events" "$tmp/local/events" "$tmp/remote/events"
+    if [ -n "$local_commit" ]; then
+        dump_validated_events_from_ref "$repo" "$EVENTS_REF" "$local_dir/events" "$project" "$store" || {
+            err "sync: local events ref failed validation; refusing to merge"
+            cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+        }
+    else
+        mkdir -p "$local_dir/events"
+    fi
+    if [ -n "$remote_commit" ]; then
+        dump_validated_events_from_ref "$repo" "$fetch_ref" "$remote_dir/events" "$project" "$store" || {
+            err "sync: remote events failed validation; local data left untouched"
+            cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+        }
+    else
+        mkdir -p "$remote_dir/events"
+    fi
+
+    # Build the union of annotated commits and detect same-ID conflicts before
+    # any line union.
+    (cd "$local_dir/events" 2>/dev/null && ls -1) > "$tmp/local.commits" 2>/dev/null || : > "$tmp/local.commits"
+    (cd "$remote_dir/events" 2>/dev/null && ls -1) > "$tmp/remote.commits" 2>/dev/null || : > "$tmp/remote.commits"
+    LC_ALL=C sort -u "$tmp/local.commits" "$tmp/remote.commits" | grep -v '^$' > "$tmp/all.commits"
+    : > "$tmp/local.contents"
+    : > "$tmp/remote.contents"
+    local commit f line id cna
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        if [ -f "$local_dir/events/$commit" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                id=$(printf '%s' "$line" | jq -r '.id')
+                cna=$(event_content_without_at "$line")
+                printf '%s\t%s\n' "$id" "$cna" >> "$tmp/local.contents"
+            done < "$local_dir/events/$commit"
+        fi
+        if [ -f "$remote_dir/events/$commit" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                id=$(printf '%s' "$line" | jq -r '.id')
+                cna=$(event_content_without_at "$line")
+                printf '%s\t%s\n' "$id" "$cna" >> "$tmp/remote.contents"
+            done < "$remote_dir/events/$commit"
+        fi
+    done < "$tmp/all.commits"
+    cat "$tmp/local.contents" "$tmp/remote.contents" > "$tmp/all.contents"
+    local conflicts
+    conflicts=$(LC_ALL=C sort -u "$tmp/all.contents" | awk -F'\t' '
+        { if ($1 in seen && seen[$1] != $2) { print $1; exit } seen[$1]=$2 }
+    ')
+    if [ -n "$conflicts" ]; then
+        # Preserve both payloads for diagnosis.
+        local conflict_id="$conflicts"
+        local ex in
+        ex=$(grep -m1 "^$conflict_id"$'\t' "$tmp/local.contents" | cut -f2- || true)
+        in=$(grep -m1 "^$conflict_id"$'\t' "$tmp/remote.contents" | cut -f2- || true)
+        if [ -n "$ex" ] && [ -n "$in" ]; then
+            mkdir -p "$common/gascity-notes/conflicts"
+            jq -cn --arg id "$conflict_id" --argjson existing "$ex" --argjson incoming "$in" \
+                '{v:1,id:$id,existing:$existing,incoming:$incoming}' > "$common/gascity-notes/conflicts/$conflict_id.json" 2>/dev/null || true
+        fi
+        err "sync: same-ID conflict for $conflict_id; local data left untouched (both payloads preserved under $common/gascity-notes/conflicts/)"
+        cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+    fi
+
+    # Merge per commit choosing the earliest observation timestamp for an ID.
+    grep -v '^$' "$tmp/all.commits" > "$tmp/all.commits2" || :
+    mv "$tmp/all.commits2" "$tmp/all.commits"
+    local c1 c2
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        : > "$tmp/cand"
+        for f in "$local_dir/events/$commit" "$remote_dir/events/$commit"; do
+            [ -f "$f" ] || continue
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                printf '%s\n' "$line" >> "$tmp/cand"
+            done < "$f"
+        done
+        jq -s -c '
+            group_by(.id)
+            | map(min_by(.at))
+            | sort_by(.id)
+            | .[]
+        ' "$tmp/cand" > "$tmp/merged/events/$commit"
+    done < "$tmp/all.commits"
+
+    # Verify no record was dropped in the union.
+    local merged_ids="$tmp/merged.ids"
+    jq -r '.id' "$tmp/merged/events"/* 2>/dev/null | LC_ALL=C sort -u > "$merged_ids" || : > "$merged_ids"
+    awk -F'\t' '{print $1}' "$tmp/all.contents" | LC_ALL=C sort -u > "$tmp/input.ids"
+    if ! cmp -s "$tmp/input.ids" "$merged_ids"; then
+        err "sync: merged event set does not match local ∪ remote; refusing to update"
+        cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+    fi
+
+    # Build the merged notes tree.
+    local stage="$tmp/stage"
+    mkdir -p "$stage/set"
+    while IFS= read -r commit || [ -n "$commit" ]; do
+        [ -n "$commit" ] || continue
+        f="$tmp/merged/events/$commit"
+        [ -s "$f" ] || continue
+        cp "$f" "$stage/set/$commit"
+    done < "$tmp/all.commits"
+    local tree local_tree new_commit
+    if [ -n "$(ls -A "$stage/set" 2>/dev/null)" ]; then
+        tree=$(build_notes_tree "$repo" "" "$stage") || { cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+    else
+        tree=$(git -C "$repo" mktree </dev/null) || { cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+    fi
+    local local_tree_oid="" remote_tree_oid=""
+    [ -n "$local_commit" ] && local_tree_oid=$(git -C "$repo" rev-parse --verify --quiet "$local_commit^{tree}" 2>/dev/null || true)
+    [ -n "$remote_commit" ] && remote_tree_oid=$(git -C "$repo" rev-parse --verify --quiet "$remote_commit^{tree}" 2>/dev/null || true)
+    local changed=0 new_commit=""
+    local remote_is_ancestor=0 local_is_ancestor=0
+    if [ -n "$local_commit" ] && [ -n "$remote_commit" ]; then
+        if [ "$local_commit" = "$remote_commit" ]; then
+            local_is_ancestor=1; remote_is_ancestor=1
+        else
+            git -C "$repo" merge-base --is-ancestor "$remote_commit" "$local_commit" 2>/dev/null && remote_is_ancestor=1 || true
+            git -C "$repo" merge-base --is-ancestor "$local_commit" "$remote_commit" 2>/dev/null && local_is_ancestor=1 || true
+        fi
+    fi
+    if [ -z "$local_commit" ] && [ -n "$remote_commit" ]; then
+        # Fast-forward first fetch when local has no notes yet.
+        new_commit="$remote_commit"; changed=1
+    elif [ -n "$local_commit" ] && [ -z "$remote_commit" ]; then
+        new_commit="$local_commit"; changed=0
+    elif [ "$local_commit" = "$remote_commit" ]; then
+        new_commit="$local_commit"; changed=0
+    elif [ "$local_is_ancestor" = "1" ] && [ "$tree" = "$remote_tree_oid" ]; then
+        new_commit="$remote_commit"; changed=1
+    elif [ "$local_is_ancestor" = "1" ] && [ "$tree" = "$local_tree_oid" ]; then
+        # Should not happen: local ancestor means merged tree is remote's.
+        new_commit="$remote_commit"; changed=1
+    elif [ "$remote_is_ancestor" = "1" ] && [ "$tree" = "$local_tree_oid" ]; then
+        new_commit="$local_commit"; changed=0
+    else
+        if [ -n "$local_commit" ] && [ "$tree" = "$local_tree_oid" ] && [ "$remote_is_ancestor" = "1" ]; then
+            new_commit="$local_commit"; changed=0
+        else
+            new_commit=$(new_notes_commit "$repo" "$tree" "gascity notes: merge remote events" "$local_commit" "$remote_commit") || {
+                cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+            }
+            changed=1
+        fi
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        local would_add would_drop would_local_change=0 would_push=0
+        would_add=$(comm -13 <(awk -F'\t' '{print $1}' "$tmp/local.contents" | LC_ALL=C sort -u) "$merged_ids" | wc -l | tr -d ' ')
+        would_drop=$(comm -23 <(awk -F'\t' '{print $1}' "$tmp/local.contents" | LC_ALL=C sort -u) "$merged_ids" | wc -l | tr -d ' ')
+        if [ -n "$new_commit" ] && [ "$new_commit" != "$local_commit" ]; then would_local_change=1; fi
+        if [ -n "$new_commit" ] && [ "$new_commit" != "$remote_commit" ]; then would_push=1; fi
+        jq -cn --arg remote "$remote" --arg json_local "$local_commit" --arg json_remote "$remote_commit" \
+            --argjson add "$would_add" --argjson drop "$would_drop" \
+            --argjson changed "$([ "$would_local_change" = "1" ] && printf true || printf false)" \
+            --argjson would_push "$([ "$would_push" = "1" ] && printf true || printf false)" \
+            '{v:1, operation:"sync", dry_run:true, remote:$remote, local_events:($json_local|if .=="" then null else . end), remote_events:($json_remote|if .=="" then null else . end), records_incoming:$add, records_present_locally:$drop, local_would_change:$changed, would_push:$would_push}'
+        cleanup_sync_tmp_refs; rm -rf "$tmp"; return 0
+    fi
+
+    # Apply the local merge under the writer lock with CAS.
+    if [ "$changed" = "1" ]; then
+        acquire_lock "$common" || { cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+        # Re-read local ref to guard against a local writer that raced our
+        # computation; on a race return 2 to retry the whole attempt.
+        local cur_local
+        cur_local=$(ref_commit_checked "$repo" "$EVENTS_REF") || { release_lock; cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1; }
+        if [ "$cur_local" != "$local_commit" ]; then
+            release_lock; cleanup_sync_tmp_refs; rm -rf "$tmp"; return 2
+        fi
+        if ! cas_update_ref "$repo" "$EVENTS_REF" "$new_commit" "$local_commit" "gascity notes: sync $remote"; then
+            release_lock; cleanup_sync_tmp_refs; rm -rf "$tmp"; return 2
+        fi
+        release_lock
+    fi
+    # Regenerate summaries locally from the merged events (all commits).
+    local summary_commits="$tmp/summary.commits"
+    if [ -s "$tmp/all.commits" ]; then
+        cp "$tmp/all.commits" "$summary_commits"
+    else
+        # Still remove any stale summaries for no events? rebuild handles it;
+        # skip when there are no commits.
+        : > "$summary_commits"
+    fi
+    if [ -s "$summary_commits" ]; then
+        update_summary_ref_for_commits "$repo" "$common" "$summary_commits" 0 || true
+    fi
+
+    # Ordinary fast-forward push of the exact event ref only.
+    local final_commit push_needed=0
+    final_commit=$(ref_commit_checked "$repo" "$EVENTS_REF")
+    if [ -n "$final_commit" ] && [ "$final_commit" != "$remote_commit" ]; then
+        push_needed=1
+    fi
+    if [ "$push_needed" = "1" ]; then
+        if ! git -C "$repo" push "$remote" "$EVENTS_REF:$EVENTS_REF" > "$tmp/push.out" 2> "$tmp/push.err"; then
+            local push_err
+            push_err=$(cat "$tmp/push.err" "$tmp/push.out" 2>/dev/null)
+            if printf '%s' "$push_err" | grep -qiE 'non-fast-forward|fetch first|\[rejected\].*(stale info|non-fast-forward)'; then
+                err "sync: push raced another writer; retrying after refetch"
+                cleanup_sync_tmp_refs; rm -rf "$tmp"; return 2
+            fi
+            err "sync: push to '$remote' failed (local records remain usable): $(printf '%s' "$push_err" | head -c 400 | tr '\n' ' ')"
+            cleanup_sync_tmp_refs; rm -rf "$tmp"; return 1
+        fi
+    fi
+    local added_total
+    added_total=$(comm -13 <(awk -F'\t' '{print $1}' "$tmp/local.contents" | LC_ALL=C sort -u) "$merged_ids" | wc -l | tr -d ' ')
+    jq -cn --arg remote "$remote" --arg local "$final_commit" --arg rcommit "$remote_commit" \
+        --argjson added "$added_total" --argjson changed "$([ "$changed" = "1" ] && printf true || printf false)" \
+        --argjson pushed "$([ "$push_needed" = "1" ] && printf true || printf false)" \
+        '{v:1, operation:"sync", dry_run:false, remote:$remote, local_events:($local|if .=="" then null else . end), previous_remote_events:($rcommit|if .=="" then null else . end), records_added:$added, local_changed:$changed, pushed:$pushed}'
+    cleanup_sync_tmp_refs
+    rm -rf "$tmp"
+    return 0
+}
+
+cmd_sync() {
+    local rig="$PRE_RIG" city="$PRE_CITY" remote="" dry_run=0 apply=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --remote) remote="${2:-}"; shift 2 ;;
+            --remote=*) remote="${1#--remote=}"; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            --apply) apply=1; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/sync/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "sync: unknown argument: $1" ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    if [ "$dry_run" = "1" ] && [ "$apply" = "1" ]; then die "sync: --dry-run and --apply are mutually exclusive"; fi
+    if [ "$dry_run" = "0" ] && [ "$apply" = "0" ]; then die "sync: pass --dry-run to preview or --apply to exchange events"; fi
+    resolve_context "$rig" "$city" 0
+    load_config "$CTX_COMMON" || exit 2
+    [ -n "$CFG_REMOTE" ] || die "sync is disabled: configure a remote with 'gc notes init --force --remote <name>'"
+    if [ -n "$remote" ] && [ "$remote" != "$CFG_REMOTE" ]; then
+        die "sync: remote '$remote' is not the configured allowlisted remote '$CFG_REMOTE'"
+    fi
+    remote="${remote:-$CFG_REMOTE}"
+    git -C "$CTX_REPO" remote get-url "$remote" >/dev/null 2>&1 || die "sync: git remote not found: $remote"
+    local dr=0
+    [ "$dry_run" = "1" ] && dr=1
+    local attempt=1 max_attempts=4 rc=0 out=""
+    while [ "$attempt" -le "$max_attempts" ]; do
+        out=$(sync_attempt "$CTX_REPO" "$CTX_COMMON" "$remote" "$CFG_PROJECT" "$CFG_STORE" "$dr")
+        rc=$?
+        if [ "$rc" = "2" ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+        fi
+        if [ "$json" = "1" ]; then
+            printf '%s\n' "$out"
+        else
+            printf '%s' "$out" | jq -r '
+                if .dry_run then
+                    "sync preview remote=\(.remote) incoming_records=\(.records_incoming) local_would_change=\(.local_would_change) would_push=\(.would_push)"
+                else
+                    "sync remote=\(.remote) records_added=\(.records_added) local_changed=\(.local_changed) pushed=\(.pushed)"
+                end'
+        fi
+        return 0
+    done
+    err "sync: gave up after $max_attempts attempts due to concurrent updates"
+    exit "$EXIT_PARTIAL"
+}
+
+# --- backfill --------------------------------------------------------------
+
+cmd_backfill() {
+    local rig="$PRE_RIG" city="$PRE_CITY" apply=0 dry_run=0 json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --apply) apply=1; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/backfill/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "backfill: unknown argument: $1" ;;
+        esac
+    done
+    need_cmd git
+    need_cmd jq
+    if [ "$apply" = "1" ] && [ "$dry_run" = "1" ]; then die "backfill: --apply and --dry-run are mutually exclusive"; fi
+    local preview=1
+    [ "$apply" = "1" ] && preview=0
+
+    local city_resolved=""
+    if [ -n "$city" ]; then
+        city_resolved="$city"
+    elif [ -n "${GC_CITY_PATH:-}" ]; then
+        city_resolved="$GC_CITY_PATH"
+    elif [ -n "${GC_CITY:-}" ]; then
+        city_resolved="$GC_CITY"
+    fi
+    load_city_rigs "$city_resolved"
+    local tmp diag summary
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-backfill.XXXXXX") || exit 3
+    diag="$tmp/diag"; summary="$tmp/summary"
+    : > "$diag"; : > "$summary"
+    local overall=0
+
+    backfill_repo_once() {
+        local allow_uninit="$1"
+        # Globals: CTX_*, CFG_*; sets BK_* counters and BK_DIAG_FILE
+        BK_SCANNED=0
+        BK_PAIRS=0
+        BK_ADDED=0
+        BK_UNCHANGED=0
+        BK_UNRESOLVED=0
+        BK_FAILED=0
+        if [ ! -f "$CTX_CONFIG" ]; then
+            if [ "$allow_uninit" = "1" ]; then return 11; fi
+            BK_FAILED=1
+            printf 'git-notes not initialized for rig %s\n' "${CTX_RIG:-$CTX_REPO}" >> "$BK_DIAG_FILE"
+            return 1
+        fi
+        load_config "$CTX_COMMON" || { BK_FAILED=1; return 1; }
+        local btmp
+        btmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-backfill-repo.XXXXXX") || { BK_FAILED=1; return 1; }
+        : > "$btmp/pending"
+        if ! bead_query_list > "$btmp/list.json"; then
+            BK_FAILED=$((BK_FAILED + 1))
+            printf 'bead list unavailable: %s\n' "$BEAD_ERR" >> "$BK_DIAG_FILE"
+            rm -rf "$btmp"
+            return 1
+        fi
+        local bead_count
+        bead_count=$(jq 'length' "$btmp/list.json")
+        BK_SCANNED=$bead_count
+        : > "$btmp/pairs"
+        jq -r '
+            .[]
+            | . as $b
+            | ([.metadata["gc.work_commit"], .metadata["forgejo_pr_head_sha"], .metadata["forgejo_pr_merge_commit"]]
+               | map(select(. != null and . != "")) | unique | .[]) as $v
+            | [($b.id // ""), ($b.status // ""), ($b.closed_at // ""), $v] | join("|")
+        ' "$btmp/list.json" > "$btmp/pairs" 2>/dev/null || : > "$btmp/pairs"
+        local bead status closed_at val commit at event id existing
+        while IFS='|' read -r bead status closed_at val; do
+            [ -n "$bead" ] || continue
+            validate_bead_id "$bead" || continue
+            [ -n "$val" ] || continue
+            BK_PAIRS=$((BK_PAIRS + 1))
+                if ! commit=$(resolve_revision "$CTX_REPO" "$val"); then
+                    BK_UNRESOLVED=$((BK_UNRESOLVED + 1))
+                    printf 'unresolved commit %s for bead %s (bead metadata)\n' "$val" "$bead" >> "$BK_DIAG_FILE"
+                    continue
+                fi
+                at=$(now_utc)
+                event=$(build_registration_event "$CTX_REPO" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" public "$at" "") || {
+                    BK_FAILED=$((BK_FAILED + 1)); continue
+                }
+                validate_event_line "$event" || { BK_FAILED=$((BK_FAILED + 1)); continue; }
+                id=$(printf '%s' "$event" | jq -r '.id')
+                existing=""
+                if notes_show_note "$CTX_REPO" "$EVENTS_REF" "$commit" > "$btmp/note" 2>/dev/null; then
+                    existing=$(event_line_by_id "$btmp/note" "$id" || true)
+                fi
+                if [ -n "$existing" ]; then
+                    if [ "$(event_content_without_at "$existing")" = "$(event_content_without_at "$event")" ]; then
+                        BK_UNCHANGED=$((BK_UNCHANGED + 1))
+                    else
+                        record_conflict "$CTX_COMMON" "$id" "$existing" "$event" || true
+                        BK_FAILED=$((BK_FAILED + 1))
+                        printf 'conflicting registration event %s for bead %s commit %s\n' "$id" "$bead" "$commit" >> "$BK_DIAG_FILE"
+                    fi
+                else
+                    printf '%s\n' "$event" >> "$btmp/pending"
+                    BK_ADDED=$((BK_ADDED + 1))
+                fi
+                if [ "$status" = "closed" ]; then
+                    event=$(build_closure_event "$CTX_REPO" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" public "$at" "$closed_at") || {
+                        BK_FAILED=$((BK_FAILED + 1)); continue
+                    }
+                    validate_event_line "$event" || { BK_FAILED=$((BK_FAILED + 1)); continue; }
+                    id=$(printf '%s' "$event" | jq -r '.id')
+                    existing=""
+                    if notes_show_note "$CTX_REPO" "$EVENTS_REF" "$commit" > "$btmp/note" 2>/dev/null; then
+                        existing=$(event_line_by_id "$btmp/note" "$id" || true)
+                    fi
+                    if [ -n "$existing" ]; then
+                        if [ "$(event_content_without_at "$existing")" = "$(event_content_without_at "$event")" ]; then
+                            BK_UNCHANGED=$((BK_UNCHANGED + 1))
+                        else
+                            record_conflict "$CTX_COMMON" "$id" "$existing" "$event" || true
+                            BK_FAILED=$((BK_FAILED + 1))
+                            printf 'conflicting closure event %s for bead %s commit %s\n' "$id" "$bead" "$commit" >> "$BK_DIAG_FILE"
+                        fi
+                    else
+                        printf '%s\n' "$event" >> "$btmp/pending"
+                        BK_ADDED=$((BK_ADDED + 1))
+                    fi
+                fi
+        done < "$btmp/pairs"
+        local pending_count
+        pending_count=$(lines_count "$btmp/pending")
+        if [ "$pending_count" -gt 0 ] && [ "$preview" = "0" ]; then
+            if ! apply_events_to_ref "$CTX_REPO" "$CTX_COMMON" "$EVENTS_REF" "$btmp/pending"; then
+                BK_ADDED=$((BK_ADDED - pending_count))
+                BK_FAILED=$((BK_FAILED + pending_count))
+                printf 'failed to write %s backfilled event(s)\n' "$pending_count" >> "$BK_DIAG_FILE"
+            fi
+        fi
+        rm -rf "$btmp"
+        [ "$BK_FAILED" -eq 0 ] && return 0 || return 1
+    }
+
+    local -a rigs
+    rigs=()
+    if [ -n "$rig" ]; then
+        resolve_context "$rig" "$city_resolved" 0
+        BK_DIAG_FILE="$diag"
+        backfill_repo_once 0 || overall=1
+        jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+            --argjson s "$BK_SCANNED" --argjson p "$BK_PAIRS" --argjson a "$BK_ADDED" \
+            --argjson u "$BK_UNCHANGED" --argjson un "$BK_UNRESOLVED" --argjson f "$BK_FAILED" \
+            '{rig:(if $rig=="" then null else $rig end), repository:$repo, beads_scanned:$s, pairs:$p, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary"
+    elif [ -n "$city_resolved" ] && [ -n "$CITY_RIGS_JSON" ]; then
+        rigs=($(printf '%s' "$CITY_RIGS_JSON" | jq -r '(.rigs // [])[] | select(.hq != true) | .name' 2>/dev/null))
+        if [ "${#rigs[@]}" -eq 0 ]; then
+            resolve_context "" "$city_resolved" 0
+            BK_DIAG_FILE="$diag"
+            backfill_repo_once 1 || overall=1
+            jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                --argjson s "$BK_SCANNED" --argjson p "$BK_PAIRS" --argjson a "$BK_ADDED" \
+                --argjson u "$BK_UNCHANGED" --argjson un "$BK_UNRESOLVED" --argjson f "$BK_FAILED" \
+                '{rig:(if $rig=="" then null else $rig end), repository:$repo, beads_scanned:$s, pairs:$p, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary"
+        else
+            local r rc
+            for r in "${rigs[@]}"; do
+                if ! resolve_repo_context "$r" "$city_resolved" 1; then
+                    overall=1
+                    continue
+                fi
+                BK_DIAG_FILE="$diag"
+                backfill_repo_once 1
+                rc=$?
+                if [ "$rc" = "11" ]; then
+                    jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" '{rig:(if $rig=="" then null else $rig end), repository:$repo, skipped:"not initialized"}' >> "$summary"
+                    continue
+                fi
+                [ "$rc" = "0" ] || overall=1
+                jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                    --argjson s "$BK_SCANNED" --argjson p "$BK_PAIRS" --argjson a "$BK_ADDED" \
+                    --argjson u "$BK_UNCHANGED" --argjson un "$BK_UNRESOLVED" --argjson f "$BK_FAILED" \
+                    '{rig:(if $rig=="" then null else $rig end), repository:$repo, beads_scanned:$s, pairs:$p, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary"
+            done
+        fi
+    else
+        local rc
+        resolve_context "" "$city_resolved" 0
+        BK_DIAG_FILE="$diag"
+        backfill_repo_once 1
+        rc=$?
+        if [ "$rc" = "11" ]; then
+            jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" '{rig:(if $rig=="" then null else $rig end), repository:$repo, skipped:"not initialized"}' >> "$summary"
+        else
+            [ "$rc" = "0" ] || overall=1
+            jq -cn --arg rig "$CTX_RIG" --arg repo "$CTX_REPO" \
+                --argjson s "$BK_SCANNED" --argjson p "$BK_PAIRS" --argjson a "$BK_ADDED" \
+                --argjson u "$BK_UNCHANGED" --argjson un "$BK_UNRESOLVED" --argjson f "$BK_FAILED" \
+                '{rig:(if $rig=="" then null else $rig end), repository:$repo, beads_scanned:$s, pairs:$p, added:$a, unchanged:$u, unresolved:$un, failed:$f}' >> "$summary"
+        fi
+    fi
+
+    if [ "$json" = "1" ]; then
+        jq -s --argjson dry "$([ "$preview" = "1" ] && printf true || printf false)" '
+            {
+                v:1, operation:"backfill", dry_run:$dry,
+                beads_scanned:(map(.beads_scanned // 0)|add//0),
+                pairs:(map(.pairs // 0)|add//0),
+                added:(map(.added // 0)|add//0),
+                unchanged:(map(.unchanged // 0)|add//0),
+                unresolved:(map(.unresolved // 0)|add//0),
+                failed:(map(.failed // 0)|add//0),
+                rigs: .
+            }' "$summary"
+    else
+        jq -r '(if .skipped then "rig \(.rig // .repository): skipped (\(.skipped))"
+                else "rig \(.rig // .repository): beads=\(.beads_scanned) pairs=\(.pairs) added=\(.added) unchanged=\(.unchanged) unresolved=\(.unresolved) failed=\(.failed)"
+                end)' "$summary"
+    fi
+    if [ -s "$diag" ]; then
+        while IFS= read -r line; do warn "$line"; done < "$diag"
+    fi
+    rm -rf "$tmp"
+    if [ "$overall" -ne 0 ]; then exit "$EXIT_PARTIAL"; fi
+}
+
+# --- doctor ----------------------------------------------------------------
+
+cmd_doctor() {
+    local rig="$PRE_RIG" city="$PRE_CITY" json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) rig="${2:-}"; shift 2 ;;
+            --rig=*) rig="${1#--rig=}"; shift ;;
+            --city) city="${2:-}"; shift 2 ;;
+            --city=*) city="${1#--city=}"; shift ;;
+            --json) json=1; shift ;;
+            -h|--help) sed -n '1,60p' "$SCRIPT_DIR/../../commands/doctor/help.md" 2>/dev/null || usage; return 0 ;;
+            *) die "doctor: unknown argument: $1" ;;
+        esac
+    done
+    local tmp findings
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-doctor.XXXXXX") || exit 3
+    findings="$tmp/findings.jsonl"
+    : > "$findings"
+    add_finding() {
+        # add_finding CHECK SEVERITY MESSAGE
+        jq -cn --arg check "$1" --arg severity "$2" --arg message "$3" \
+            '{check:$check, severity:$severity, message:$message}' >> "$findings"
+    }
+    local dep_ok=1
+    for c in git jq bash; do
+        command -v "$c" >/dev/null 2>&1 || { dep_ok=0; add_finding dependencies error "missing required dependency: $c"; }
+    done
+    local repo=""; local resolve_rc=0
+    if resolve_repo_context "$rig" "$city" 0 2>"$tmp/ctx.err"; then
+        repo="$CTX_REPO"
+    else
+        resolve_rc=$?
+        add_finding repository error "$(head -c 400 "$tmp/ctx.err" | tr '\n' ' ')"
+    fi
+
+    if [ -n "$repo" ]; then
+        # Identity configuration.
+        if [ ! -f "$CTX_CONFIG" ]; then
+            add_finding identity error "git-notes is not initialized (run init)"
+        else
+            if load_config "$CTX_COMMON" 2>"$tmp/cfg.err"; then
+                if [ -n "$CFG_REMOTE" ]; then
+                    if ! git -C "$repo" remote get-url "$CFG_REMOTE" >/dev/null 2>&1; then
+                        add_finding identity warning "configured sync remote '$CFG_REMOTE' is not a git remote"
+                    fi
+                fi
+            else
+                add_finding identity error "$(head -c 400 "$tmp/cfg.err" | tr '\n' ' ')"
+            fi
+        fi
+        # Git identity for writing notes commits.
+        if ! git -C "$repo" var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+            add_finding git-identity warning "git author/committer identity is not configured"
+        fi
+        # Store selection.
+        if use_gc_store; then
+            if [ -n "$CITY_RIGS_JSON" ] && rig_exists "$CTX_RIG"; then
+                local beads_state
+                beads_state=$(rig_field "$CTX_RIG" beads)
+                [ "$beads_state" = "initialized" ] || add_finding store warning "rig $CTX_RIG bead store is not initialized"
+            fi
+        else
+            add_finding store warning "gc CLI not found in PATH; register/reconcile/backfill cannot reach a bead store"
+        fi
+        # Refs and records.
+        local ref line commit note invalid=0 missing=0 bad_refs=0
+        for ref in "$EVENTS_REF" "$SUMMARY_REF" "$PRIVATE_REF"; do
+            if git -C "$repo" show-ref --verify --quiet "$ref"; then
+                if ! git -C "$repo" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null 2>&1; then
+                    add_finding refs error "notes ref exists but is not a commit: $ref"
+                    bad_refs=1
+                fi
+            fi
+        done
+        local tref
+        while IFS= read -r tref || [ -n "$tref" ]; do
+            [ -n "$tref" ] || continue
+            add_finding refs warning "stale pack-owned temporary ref: $tref"
+        done <<EOF
+$(git -C "$repo" for-each-ref --format='%(refname)' "$TMP_REF_ROOT" 2>/dev/null)
+EOF
+        for ref in "$EVENTS_REF" "$PRIVATE_REF"; do
+            if ! git -C "$repo" show-ref --verify --quiet "$ref"; then continue; fi
+            local commits
+            commits=$(notes_list_commits "$repo" "$ref")
+            while IFS= read -r commit || [ -n "$commit" ]; do
+                [ -n "$commit" ] || continue
+                if ! notes_show_note "$repo" "$ref" "$commit" > "$tmp/note" 2>/dev/null; then
+                    add_finding records warning "cannot read note for $commit in $ref"
+                    continue
+                fi
+                while IFS= read -r line || [ -n "$line" ]; do
+                    [ -n "$line" ] || continue
+                    if ! validate_event_line "$line"; then
+                        invalid=$((invalid + 1))
+                        add_finding records error "invalid event record in $ref for commit $commit"
+                        continue
+                    fi
+                    local evcommit evscope evid
+                    evcommit=$(printf '%s' "$line" | jq -r '.commit')
+                    evscope=$(printf '%s' "$line" | jq -r '.scope')
+                    evid=$(printf '%s' "$line" | jq -r '.id')
+                    [ "$evcommit" = "$commit" ] || add_finding records error "event $evid in $ref for $commit names commit $evcommit"
+                    if [ "$ref" = "$EVENTS_REF" ] && [ "$evscope" != "public" ]; then
+                        add_finding records error "event $evid in shareable events has scope=$evscope"
+                    fi
+                    if [ "$ref" = "$PRIVATE_REF" ] && [ "$evscope" != "private" ]; then
+                        add_finding records error "event $evid in private notes has scope=$evscope"
+                    fi
+                    if ! verify_event_identity "$repo" "$line"; then
+                        add_finding records error "event $evid identity does not match its canonical tuple"
+                    fi
+                    if ! git -C "$repo" cat-file -e "$evcommit^{commit}" 2>/dev/null; then
+                        missing=$((missing + 1))
+                        add_finding records warning "event $evid references missing commit object $evcommit"
+                    fi
+                done < "$tmp/note"
+            done <<EOF
+$commits
+EOF
+        done
+        if [ -d "$CTX_COMMON/gascity-notes/conflicts" ]; then
+            local cf count
+            count=$(find "$CTX_COMMON/gascity-notes/conflicts" -type f 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$count" -gt 0 ]; then
+                add_finding conflicts warning "$count preserved conflict record(s) in $CTX_COMMON/gascity-notes/conflicts"
+            fi
+        fi
+        # Summaries staleness: build expected summaries and compare.
+        if [ "$bad_refs" = "0" ]; then
+            local commits_all="$tmp/commits.all"
+            notes_list_commits "$repo" "$EVENTS_REF" > "$commits_all" 2>/dev/null || : > "$commits_all"
+            local stale=0 expected current summary_extra=0
+            while IFS= read -r commit || [ -n "$commit" ]; do
+                [ -n "$commit" ] || continue
+                expected_summary_for_commit "$repo" "$commit" "$EVENTS_REF" > "$tmp/expected"
+                if notes_show_note "$repo" "$SUMMARY_REF" "$commit" > "$tmp/current" 2>/dev/null; then
+                    if ! cmp -s "$tmp/expected" "$tmp/current"; then
+                        stale=$((stale + 1))
+                    fi
+                elif [ -s "$tmp/expected" ]; then
+                    stale=$((stale + 1))
+                fi
+            done < "$commits_all"
+            # Extra summaries for commits with no public events.
+            if git -C "$repo" show-ref --verify --quiet "$SUMMARY_REF"; then
+                local sc
+                sc=$(notes_list_commits "$repo" "$SUMMARY_REF")
+                while IFS= read -r commit || [ -n "$commit" ]; do
+                    [ -n "$commit" ] || continue
+                    expected_summary_for_commit "$repo" "$commit" "$EVENTS_REF" > "$tmp/expected"
+                    if [ ! -s "$tmp/expected" ] && notes_show_note "$repo" "$SUMMARY_REF" "$commit" >/dev/null 2>&1; then
+                        summary_extra=$((summary_extra + 1))
+                    fi
+                done <<EOF
+$sc
+EOF
+            fi
+            if [ "$stale" -gt 0 ] || [ "$summary_extra" -gt 0 ]; then
+                add_finding summaries warning "$stale stale and $summary_extra extra summary note(s); run rebuild --apply"
+            fi
+        fi
+        # Order readiness (pack-owned files).
+        local pack_dir="${GC_PACK_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd -P)}"
+        local order_file
+        for order_file in orders/git-notes-reconcile-on-close.toml orders/git-notes-reconcile.toml; do
+            [ -f "$pack_dir/$order_file" ] || add_finding orders warning "missing pack order file: $order_file"
+        done
+        [ -x "$pack_dir/assets/scripts/order-reconcile.sh" ] || add_finding orders warning "order helper is not executable: assets/scripts/order-reconcile.sh"
+        [ -x "$pack_dir/assets/scripts/git-notes" ] || add_finding orders warning "pack helper is not executable: assets/scripts/git-notes"
+    fi
+
+    local finding_count error_count
+    finding_count=$(lines_count "$findings")
+    error_count=$(jq -s '[.[] | select(.severity == "error")] | length' "$findings" 2>/dev/null || printf 0)
+    if [ "$json" = "1" ]; then
+        jq -s --arg repo "$repo" --arg rig "$CTX_RIG" \
+            --argjson ok "$([ "$finding_count" -eq 0 ] && printf true || printf false)" '
+            {v:1, operation:"doctor", repository:($repo|if .=="" then null else . end),
+             rig:($rig|if .=="" then null else . end), ok:$ok,
+             findings: .}' "$findings"
+    else
+        if [ "$finding_count" -eq 0 ]; then
+            printf 'git-notes doctor: ok repository=%s\n' "$repo"
+        else
+            printf 'git-notes doctor: %s finding(s) repository=%s\n' "$finding_count" "$repo"
+            jq -sr '.[] | "  [\(.severity)] \(.check): \(.message)"' "$findings"
+        fi
+    fi
+    rm -rf "$tmp"
+    if [ "$finding_count" -ne 0 ]; then exit "$EXIT_PARTIAL"; fi
+}
+
+# --- dispatch --------------------------------------------------------------
+
+main() {
+    local verb=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --rig) PRE_RIG="${2:-}"; shift 2 ;;
+            --rig=*) PRE_RIG="${1#--rig=}"; shift ;;
+            --city) PRE_CITY="${2:-}"; shift 2 ;;
+            --city=*) PRE_CITY="${1#--city=}"; shift ;;
+            -h|--help) usage; return 0 ;;
+            -*) break ;;
+            *) verb="$1"; shift; break ;;
+        esac
+    done
+    [ -n "$verb" ] || { usage >&2; return 2; }
+    case "$verb" in
+        init) cmd_init "$@" ;;
+        register) cmd_register "$@" ;;
+        add) cmd_add "$@" ;;
+        show) cmd_show "$@" ;;
+        bead) cmd_bead "$@" ;;
+        context) cmd_context "$@" ;;
+        reconcile) cmd_reconcile "$@" ;;
+        rebuild) cmd_rebuild "$@" ;;
+        sync) cmd_sync "$@" ;;
+        backfill) cmd_backfill "$@" ;;
+        doctor) cmd_doctor "$@" ;;
+        *) usage >&2; die "unknown command: $verb" ;;
+    esac
+}
+
+main "$@"
