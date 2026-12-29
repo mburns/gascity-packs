@@ -165,12 +165,16 @@ class Sandbox:
         target.write_text(json.dumps(beads, indent=2), encoding="utf-8")
         return target
 
-    def repo(self, name: str = "repo", files: dict[str, str] | None = None) -> tuple[Path, list[str]]:
+    def repo(
+        self, name: str = "repo", files: dict[str, str] | None = None
+    ) -> tuple[Path, list[str]]:
         repo = self.root / name
         repo.mkdir(parents=True, exist_ok=True)
         git(repo, "init", "-q", "-b", "main", env=self.env)
         commits: list[str] = []
-        for filename, content in (files or {"a.txt": "one\n", "b.txt": "two\n"}).items():
+        for filename, content in (
+            files or {"a.txt": "one\n", "b.txt": "two\n"}
+        ).items():
             path = repo / filename
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
@@ -207,7 +211,13 @@ class Sandbox:
             )
         return result
 
-    def json(self, repo: Path | str, *args: str, env: dict | None = None, input_text: str | None = None) -> dict:
+    def json(
+        self,
+        repo: Path | str,
+        *args: str,
+        env: dict | None = None,
+        input_text: str | None = None,
+    ) -> dict:
         if "--" in args:
             idx = args.index("--")
             args = (*args[:idx], "--json", *args[idx:])
@@ -234,7 +244,9 @@ class Sandbox:
         self.run(repo, *args, env=env, check=True)
 
 
-def git(repo: Path | str, *args: str, env: dict | None = None, check: bool = True) -> str:
+def git(
+    repo: Path | str, *args: str, env: dict | None = None, check: bool = True
+) -> str:
     run_env = dict(os.environ)
     if env:
         run_env.update(env)
@@ -255,7 +267,15 @@ def git(repo: Path | str, *args: str, env: dict | None = None, check: bool = Tru
 
 def ref_tip(repo: Path, ref: str) -> str:
     result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{ref}^{{commit}}",
+        ],
         text=True,
         capture_output=True,
     )
@@ -266,7 +286,9 @@ def note_text(repo: Path, ref: str, commit: str) -> str:
     return git(repo, "notes", f"--ref={ref}", "show", commit).strip()
 
 
-def events_for(repo: Path, ref: str = "refs/notes/gascity-events") -> dict[str, list[dict]]:
+def events_for(
+    repo: Path, ref: str = "refs/notes/gascity-events"
+) -> dict[str, list[dict]]:
     """Return {commit: [event, ...]} from a notes ref."""
     result = subprocess.run(
         ["git", "-C", str(repo), "notes", f"--ref={ref}", "list"],
@@ -295,10 +317,18 @@ def all_events(repo: Path, ref: str = "refs/notes/gascity-events") -> list[dict]
 def snapshot_git_state(repo: Path, env: dict, user_commit: str = "HEAD") -> dict:
     return {
         "head": git(repo, "rev-parse", "HEAD", env=env),
-        "status": git(repo, "status", "--porcelain=v1", "--untracked-files=all", env=env),
+        "status": git(
+            repo, "status", "--porcelain=v1", "--untracked-files=all", env=env
+        ),
         "index": git(repo, "ls-files", "-s", env=env),
         "config": git(repo, "config", "--local", "--list", env=env),
-        "notes": git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/notes", env=env),
+        "notes": git(
+            repo,
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/notes",
+            env=env,
+        ),
         "user_note": git(repo, "notes", "show", user_commit, env=env, check=False),
     }
 
@@ -359,7 +389,9 @@ def test_register_add_show_context_preserves_source_and_user_notes(sb: Sandbox) 
     assert len(bead["records"]) == 3
     assert {r["commit"] for r in bead["records"]} == {c1, c2}
 
-    ctx = sb.json(repo, "context", "--limit", "10", "--max-bytes", "4096", "--", "a.txt")
+    ctx = sb.json(
+        repo, "context", "--limit", "10", "--max-bytes", "4096", "--", "a.txt"
+    )
     assert [r["commit"] for r in ctx["records"]] == [c1]
     assert ctx["records"][0]["bead"] == "demo-1"
     assert ctx["truncated"] is False
@@ -384,9 +416,21 @@ def test_register_add_show_context_preserves_source_and_user_notes(sb: Sandbox) 
     again = sb.json(repo, "register", "--bead", "demo-1", c1, c2)
     assert again["added"] == 0 and again["unchanged"] == 2 and again["changed"] is False
     again2 = sb.json(
-        repo, "add", "--bead", "demo-1", "--kind", "decision", "--key", "pool-limit",
-        "--agent", "worker-1", "--session", "sess-1",
-        c2, "--text", "Cap the pool at eight.",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "decision",
+        "--key",
+        "pool-limit",
+        "--agent",
+        "worker-1",
+        "--session",
+        "sess-1",
+        c2,
+        "--text",
+        "Cap the pool at eight.",
     )
     assert again2["added"] == 0 and again2["changed"] is False
     assert ref_tip(repo, "refs/notes/gascity-events") == ev_tip
@@ -394,15 +438,34 @@ def test_register_add_show_context_preserves_source_and_user_notes(sb: Sandbox) 
 
     # Same ID with conflicting content surfaces a conflict and preserves both.
     conflict = sb.run(
-        repo, "add", "--bead", "demo-1", "--kind", "decision", "--key", "pool-limit",
-        c2, "--text", "Cap the pool at ten.",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "decision",
+        "--key",
+        "pool-limit",
+        c2,
+        "--text",
+        "Cap the pool at ten.",
     )
     assert conflict.returncode == 1
     assert "conflict" in conflict.stderr.lower()
     assert ref_tip(repo, "refs/notes/gascity-events") == ev_tip
-    conflicts_dir = Path(
-        git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", env=sb.env).strip()
-    ) / "gascity-notes" / "conflicts"
+    conflicts_dir = (
+        Path(
+            git(
+                repo,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                env=sb.env,
+            ).strip()
+        )
+        / "gascity-notes"
+        / "conflicts"
+    )
     assert list(conflicts_dir.glob("evt-*.json"))
 
     # Validation happens before writing: missing bead and bad revision write nothing.
@@ -416,7 +479,9 @@ def test_register_add_show_context_preserves_source_and_user_notes(sb: Sandbox) 
     # A command wrapper works without GC_PACK_DIR set (direct entrypoint fallback).
     no_pack_env = {k: v for k, v in sb.env.items() if k != "GC_PACK_DIR"}
     wrapper = sb.run(
-        repo, c2, "--json",
+        repo,
+        c2,
+        "--json",
         env=no_pack_env,
         script=PACK_DIR / "commands" / "show" / "run.sh",
     )
@@ -463,14 +528,31 @@ def test_context_handles_hostile_paths_text_and_byte_budget(sb: Sandbox) -> None
     malicious = "\x1b[31mEVIL\x1b[0m $(touch PWNED) \u202e " + ("A" * 6000)
     sb.run(
         repo,
-        "add", "--bead", "bead-a", "--kind", "decision", "--key", "hostile",
-        c_literal, "--text", malicious,
+        "add",
+        "--bead",
+        "bead-a",
+        "--kind",
+        "decision",
+        "--key",
+        "hostile",
+        c_literal,
+        "--text",
+        malicious,
         check=True,
     )
     # Oversized text is rejected before writing.
     too_big = sb.run(
-        repo, "add", "--bead", "bead-a", "--kind", "decision", "--key", "big",
-        c_literal, "--text", "B" * 9000,
+        repo,
+        "add",
+        "--bead",
+        "bead-a",
+        "--kind",
+        "decision",
+        "--key",
+        "big",
+        c_literal,
+        "--text",
+        "B" * 9000,
     )
     assert too_big.returncode == 2
 
@@ -485,7 +567,15 @@ def test_context_handles_hostile_paths_text_and_byte_budget(sb: Sandbox) -> None
     # Budget is enforced for JSON and human output.
     for budget in (256, 512, 1024):
         res = sb.run(
-            repo, "context", "--limit", "50", "--max-bytes", str(budget), "--json", "--", literal
+            repo,
+            "context",
+            "--limit",
+            "50",
+            "--max-bytes",
+            str(budget),
+            "--json",
+            "--",
+            literal,
         )
         assert res.returncode == 0, res.stderr
         assert len(res.stdout.encode("utf-8")) <= budget
@@ -522,12 +612,18 @@ def test_reconcile_closure_lifecycle_idempotent_and_store_failures(sb: Sandbox) 
     assert dry["examined"] == 2 and dry["added"] == 0 and dry["unchanged"] == 2
     assert ref_tip(repo, "refs/notes/gascity-events") == ev_tip
 
-    sb.write_beads([{**open_bead("demo-1"), "status": "closed", "closed_at": "2026-12-28T12:00:00Z"}])
+    sb.write_beads(
+        [
+            {
+                **open_bead("demo-1"),
+                "status": "closed",
+                "closed_at": "2026-12-28T12:00:00Z",
+            }
+        ]
+    )
     applied = sb.json(repo, "reconcile")
     assert applied["examined"] == 2 and applied["added"] == 2 and applied["failed"] == 0
-    closures = [
-        e for e in all_events(repo) if e["kind"] == "closure"
-    ]
+    closures = [e for e in all_events(repo) if e["kind"] == "closure"]
     assert len(closures) == 2
     assert all(e["key"] == "closed:2026-12-28T12:00:00Z" for e in closures)
     assert all(e["closed_at"] == "2026-12-28T12:00:00Z" for e in closures)
@@ -546,7 +642,15 @@ def test_reconcile_closure_lifecycle_idempotent_and_store_failures(sb: Sandbox) 
     assert len([e for e in all_events(repo) if e["kind"] == "closure"]) == 2
 
     # A new close transition gets a distinct durable key.
-    sb.write_beads([{**open_bead("demo-1"), "status": "closed", "closed_at": "2026-12-29T09:30:00Z"}])
+    sb.write_beads(
+        [
+            {
+                **open_bead("demo-1"),
+                "status": "closed",
+                "closed_at": "2026-12-29T09:30:00Z",
+            }
+        ]
+    )
     reclosed = sb.json(repo, "reconcile")
     assert reclosed["added"] == 2
     keys = {e["key"] for e in all_events(repo) if e["kind"] == "closure"}
@@ -569,7 +673,9 @@ def test_reconcile_closure_lifecycle_idempotent_and_store_failures(sb: Sandbox) 
 
     # Unavailable store is a failure with a diagnostic, preserving good data.
     unavailable = sb.run(
-        repo, "reconcile", "--json",
+        repo,
+        "reconcile",
+        "--json",
         env={"FAKE_BEADS_JSON": str(sb.root / "missing-beads.json")},
     )
     assert unavailable.returncode == 1
@@ -581,7 +687,15 @@ def test_reconcile_bounded_fair_passes_and_cursor_loss(sb: Sandbox) -> None:
     files = {f"f{i}.txt": f"file {i}\n" for i in range(4)}
     repo, commits = sb.repo(files=files)
     beads_commits = commits[:4]
-    sb.write_beads([{**open_bead("demo-many"), "status": "closed", "closed_at": "2026-12-28T01:02:03Z"}])
+    sb.write_beads(
+        [
+            {
+                **open_bead("demo-many"),
+                "status": "closed",
+                "closed_at": "2026-12-28T01:02:03Z",
+            }
+        ]
+    )
     sb.init_repo(repo)
     sb.run(repo, "register", "--bead", "demo-many", *beads_commits, check=True)
 
@@ -593,7 +707,9 @@ def test_reconcile_bounded_fair_passes_and_cursor_loss(sb: Sandbox) -> None:
     assert total_added == 4
     assert len([e for e in all_events(repo) if e["kind"] == "closure"]) == 4
 
-    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    common = Path(
+        git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    )
     cursor = common / "gascity-notes" / "reconcile-cursor.json"
     # A bounded pass keeps a disposable cursor for fair rotation.
     assert cursor.exists()
@@ -613,19 +729,44 @@ def test_reconcile_bounded_fair_passes_and_cursor_loss(sb: Sandbox) -> None:
     assert not cursor.exists()
 
 
-def test_rewrites_keep_original_evidence_and_successors_are_explicit(sb: Sandbox) -> None:
+def test_rewrites_keep_original_evidence_and_successors_are_explicit(
+    sb: Sandbox,
+) -> None:
     repo, (c1, c2) = sb.repo()
     sb.write_beads([open_bead("demo-1")])
     sb.init_repo(repo)
     sb.run(repo, "register", "--bead", "demo-1", c1, check=True)
     review = sb.json(
-        repo, "add", "--bead", "demo-1", "--kind", "review", "--key", "review-1",
-        c1, "--text", "Reviewed against the original object.",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "review",
+        "--key",
+        "review-1",
+        c1,
+        "--text",
+        "Reviewed against the original object.",
     )
     verify = sb.json(
-        repo, "add", "--bead", "demo-1", "--kind", "verification", "--key", "verify-1",
-        "--check", "unit", "--result", "pass", "--run", "run-123",
-        c1, "--text", "Unit tests pass on this tree.",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "verification",
+        "--key",
+        "verify-1",
+        "--check",
+        "unit",
+        "--result",
+        "pass",
+        "--run",
+        "run-123",
+        c1,
+        "--text",
+        "Unit tests pass on this tree.",
     )
     assert verify["event"]["result"] == "pass"
 
@@ -639,16 +780,16 @@ def test_rewrites_keep_original_evidence_and_successors_are_explicit(sb: Sandbox
     # Original evidence stays tied to the original commit object.
     old_show = sb.json(repo, "show", c1)
     assert {r["kind"] for r in old_show["records"]} == {
-        "registration", "review", "verification"
+        "registration",
+        "review",
+        "verification",
     }
     # The rewritten commit inherits nothing, even though its tree is close.
     new_show = sb.json(repo, "show", c1_new)
     assert new_show["records"] == []
 
     # Explicit successor registration with a lineage reference.
-    reg_id = next(
-        r["id"] for r in old_show["records"] if r["kind"] == "registration"
-    )
+    reg_id = next(r["id"] for r in old_show["records"] if r["kind"] == "registration")
     successor = sb.json(
         repo, "register", "--bead", "demo-1", "--supersedes", reg_id, c1_new
     )
@@ -666,13 +807,33 @@ def test_private_scope_excluded_from_summary_and_default_context(sb: Sandbox) ->
     sb.init_repo(repo)
     sb.run(repo, "register", "--bead", "demo-1", c1, check=True)
     sb.run(
-        repo, "add", "--bead", "demo-1", "--kind", "decision", "--key", "public-note",
-        c1, "--text", "Public decision.",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "decision",
+        "--key",
+        "public-note",
+        c1,
+        "--text",
+        "Public decision.",
         check=True,
     )
     priv = sb.json(
-        repo, "add", "--bead", "demo-1", "--kind", "observation", "--key", "secret-note",
-        "--scope", "private", c1, "--text", "LOCAL-ONLY-TEXT",
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "observation",
+        "--key",
+        "secret-note",
+        "--scope",
+        "private",
+        c1,
+        "--text",
+        "LOCAL-ONLY-TEXT",
     )
     assert priv["event"]["scope"] == "private"
 
@@ -754,8 +915,16 @@ def test_parallel_linked_worktrees_retain_all_events(sb: Sandbox) -> None:
         procs.append(
             spawn(
                 [
-                    "add", "--bead", "sh-1", "--kind", "decision",
-                    "--key", f"w1-{i}", target, "--text", f"worktree one note {i}",
+                    "add",
+                    "--bead",
+                    "sh-1",
+                    "--kind",
+                    "decision",
+                    "--key",
+                    f"w1-{i}",
+                    target,
+                    "--text",
+                    f"worktree one note {i}",
                 ],
                 wt1,
             )
@@ -763,8 +932,16 @@ def test_parallel_linked_worktrees_retain_all_events(sb: Sandbox) -> None:
         procs.append(
             spawn(
                 [
-                    "add", "--bead", "sh-2", "--kind", "decision",
-                    "--key", f"w2-{i}", target, "--text", f"worktree two note {i}",
+                    "add",
+                    "--bead",
+                    "sh-2",
+                    "--kind",
+                    "decision",
+                    "--key",
+                    f"w2-{i}",
+                    target,
+                    "--text",
+                    f"worktree two note {i}",
                 ],
                 wt2,
             )
@@ -798,8 +975,22 @@ def test_multi_rig_ambiguity_mismatch_and_no_cross_store_leak(sb: Sandbox) -> No
     repo_b, (cb, _) = sb.repo(name="repo-b")
     rigs = {
         "rigs": [
-            {"name": "rig-a", "path": str(repo_a), "prefix": "aa", "hq": False, "suspended": False, "beads": "initialized"},
-            {"name": "rig-b", "path": str(repo_b), "prefix": "bb", "hq": False, "suspended": False, "beads": "initialized"},
+            {
+                "name": "rig-a",
+                "path": str(repo_a),
+                "prefix": "aa",
+                "hq": False,
+                "suspended": False,
+                "beads": "initialized",
+            },
+            {
+                "name": "rig-b",
+                "path": str(repo_b),
+                "prefix": "bb",
+                "hq": False,
+                "suspended": False,
+                "beads": "initialized",
+            },
         ]
     }
     rigs_path = sb.root / "rigs.json"
@@ -808,8 +999,26 @@ def test_multi_rig_ambiguity_mismatch_and_no_cross_store_leak(sb: Sandbox) -> No
     beads_dir.mkdir()
     # Same bead ID present in both stores.
     same_id = "same-1"
-    sb.write_beads([{**open_bead(same_id), "status": "closed", "closed_at": "2026-12-28T01:00:00Z"}], beads_dir / "rig-a.json")
-    sb.write_beads([{**open_bead(same_id), "status": "closed", "closed_at": "2026-12-28T02:00:00Z"}], beads_dir / "rig-b.json")
+    sb.write_beads(
+        [
+            {
+                **open_bead(same_id),
+                "status": "closed",
+                "closed_at": "2026-12-28T01:00:00Z",
+            }
+        ],
+        beads_dir / "rig-a.json",
+    )
+    sb.write_beads(
+        [
+            {
+                **open_bead(same_id),
+                "status": "closed",
+                "closed_at": "2026-12-28T02:00:00Z",
+            }
+        ],
+        beads_dir / "rig-b.json",
+    )
     env = {
         "GC_CITY_PATH": str(city),
         "FAKE_RIGS_JSON": str(rigs_path),
@@ -824,12 +1033,10 @@ def test_multi_rig_ambiguity_mismatch_and_no_cross_store_leak(sb: Sandbox) -> No
     result = sb.json(city, "reconcile", env={**env, "GC_CITY_PATH": str(city)})
     assert result["examined"] == 2 and result["added"] == 2
     assert all(
-        e["project"] == "proj-a" and e["store"] == "store-a"
-        for e in all_events(repo_a)
+        e["project"] == "proj-a" and e["store"] == "store-a" for e in all_events(repo_a)
     )
     assert all(
-        e["project"] == "proj-b" and e["store"] == "store-b"
-        for e in all_events(repo_b)
+        e["project"] == "proj-b" and e["store"] == "store-b" for e in all_events(repo_b)
     )
     assert all(e["commit"] == ca for e in all_events(repo_a))
     assert all(e["commit"] == cb for e in all_events(repo_b))
@@ -850,17 +1057,38 @@ def test_multi_rig_ambiguity_mismatch_and_no_cross_store_leak(sb: Sandbox) -> No
     assert ref_tip(repo_b, "refs/notes/gascity-events") == tips_b
 
     # Wrong rig selection from inside another repository is rejected.
-    mismatch = sb.run(repo_a, "register", "--bead", "aa-1", ca, "--rig", "rig-b", env=env)
+    mismatch = sb.run(
+        repo_a, "register", "--bead", "aa-1", ca, "--rig", "rig-b", env=env
+    )
     assert mismatch.returncode == 2
     assert "mismatched" in mismatch.stderr.lower()
     assert ref_tip(repo_a, "refs/notes/gascity-events") == tips_a
 
     # Imported/mismatched project identity is reported as unresolved mapping,
     # not applied against local Beads.
-    sb.write_beads([{**open_bead("bb-2"), "status": "closed", "closed_at": "2026-12-28T03:00:00Z"}], beads_dir / "rig-b.json")
+    sb.write_beads(
+        [
+            {
+                **open_bead("bb-2"),
+                "status": "closed",
+                "closed_at": "2026-12-28T03:00:00Z",
+            }
+        ],
+        beads_dir / "rig-b.json",
+    )
     sb.run(repo_b, "register", "--bead", "bb-2", cb, env=env, check=True)
     # Rewrite rig-b's identity so existing events (proj-b/store-b) no longer match.
-    sb.run(repo_b, "init", "--force", "--project", "other", "--store", "other", env=env, check=True)
+    sb.run(
+        repo_b,
+        "init",
+        "--force",
+        "--project",
+        "other",
+        "--store",
+        "other",
+        env=env,
+        check=True,
+    )
     tip_b = ref_tip(repo_b, "refs/notes/gascity-events")
     unresolved = sb.run(repo_b, "reconcile", "--json", env=env)
     assert unresolved.returncode == 0
@@ -868,6 +1096,56 @@ def test_multi_rig_ambiguity_mismatch_and_no_cross_store_leak(sb: Sandbox) -> No
     assert data["unresolved"] >= 1 and data["added"] == 0
     assert "unresolved mapping" in unresolved.stderr
     assert ref_tip(repo_b, "refs/notes/gascity-events") == tip_b
+
+
+def test_placeholder_rig_path_uses_the_sessions_checkout(sb: Sandbox) -> None:
+    """In a pod the rig path is an empty placeholder and GC_DIR is the checkout."""
+    city = sb.root / "city"
+    placeholder = city / "external-rigs" / "team"
+    checkout = city / "pods" / "team"
+    unrelated = sb.root / "unrelated"
+    placeholder.mkdir(parents=True)
+    for repo in (checkout, unrelated):
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], env=sb.env, check=True)
+    rigs = sb.root / "rigs.json"
+    rigs.write_text(
+        json.dumps(
+            {"rigs": [{"name": "team", "path": str(placeholder), "prefix": "tm"}]}
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        **sb.env,
+        "FAKE_RIGS_JSON": str(rigs),
+        "GC_CITY_PATH": str(city),
+        "GC_RIG": "team",
+        "GC_DIR": str(checkout),
+    }
+
+    def init(cwd: Path, **extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(SCRIPT), "init", "--project", "team", "--store", "team-store"],
+            cwd=cwd,
+            env={**env, **extra},
+            text=True,
+            capture_output=True,
+        )
+
+    # From the city root, as an order or a fresh shell would run it.
+    result = init(city)
+    assert result.returncode == 0, result.stderr
+    assert (checkout / ".git" / "gascity-notes" / "config.json").is_file()
+
+    # Another repository must still not be taken for the rig.
+    result = init(unrelated)
+    assert result.returncode == 2
+    assert "mismatched repository and rig" in result.stderr
+    assert not (unrelated / ".git" / "gascity-notes").exists()
+
+    # Nor may the session's checkout stand in for a rig that is not its own.
+    result = init(city, GC_RIG="other")
+    assert result.returncode == 2
 
 
 def test_parallel_worktrees_serialization_cas_under_contention(sb: Sandbox) -> None:
@@ -880,10 +1158,23 @@ def test_parallel_worktrees_serialization_cas_under_contention(sb: Sandbox) -> N
     procs = [
         subprocess.Popen(
             [
-                str(SCRIPT), "add", "--bead", "demo-1", "--kind", "decision",
-                "--key", f"burst-{i}", c1, "--text", f"burst note {i}",
+                str(SCRIPT),
+                "add",
+                "--bead",
+                "demo-1",
+                "--kind",
+                "decision",
+                "--key",
+                f"burst-{i}",
+                c1,
+                "--text",
+                f"burst note {i}",
             ],
-            cwd=str(repo), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(repo),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         for i in range(8)
     ]
@@ -930,15 +1221,17 @@ def test_backfill_imports_only_explicit_metadata_and_is_idempotent(sb: Sandbox) 
     assert ref_tip(repo, "refs/notes/gascity-events") == ""
 
     applied = sb.json(repo, "backfill", "--apply")
-    assert applied["added"] == 5 and applied["unresolved"] == 1 and applied["failed"] == 0
+    assert (
+        applied["added"] == 5 and applied["unresolved"] == 1 and applied["failed"] == 0
+    )
     events = all_events(repo)
     assert {e["commit"] for e in events} == {c1, c2, c4}
     assert c3 not in {e["commit"] for e in events}
     assert all("SECRET" not in e["text"] for e in events)
     assert len([e for e in events if e["kind"] == "closure"]) == 2
-    assert {
-        e["key"] for e in events if e["kind"] == "closure"
-    } == {"closed:2026-12-27T06:05:15Z"}
+    assert {e["key"] for e in events if e["kind"] == "closure"} == {
+        "closed:2026-12-27T06:05:15Z"
+    }
 
     ev_tip = ref_tip(repo, "refs/notes/gascity-events")
     sum_tip = ref_tip(repo, "refs/notes/gascity")
@@ -950,10 +1243,31 @@ def test_backfill_imports_only_explicit_metadata_and_is_idempotent(sb: Sandbox) 
 
 def test_doctor_and_rebuild_repair_stale_or_interrupted_state(sb: Sandbox) -> None:
     repo, (c1, c2) = sb.repo()
-    sb.write_beads([{**open_bead("demo-1"), "status": "closed", "closed_at": "2026-12-28T01:00:00Z"}])
+    sb.write_beads(
+        [
+            {
+                **open_bead("demo-1"),
+                "status": "closed",
+                "closed_at": "2026-12-28T01:00:00Z",
+            }
+        ]
+    )
     sb.init_repo(repo)
     sb.run(repo, "register", "--bead", "demo-1", c1, check=True)
-    sb.run(repo, "add", "--bead", "demo-1", "--kind", "decision", "--key", "k1", c1, "--text", "hello", check=True)
+    sb.run(
+        repo,
+        "add",
+        "--bead",
+        "demo-1",
+        "--kind",
+        "decision",
+        "--key",
+        "k1",
+        c1,
+        "--text",
+        "hello",
+        check=True,
+    )
     sb.run(repo, "reconcile", check=True)
 
     clean = sb.run(repo, "doctor", "--json")
@@ -990,7 +1304,17 @@ def test_doctor_and_rebuild_repair_stale_or_interrupted_state(sb: Sandbox) -> No
     assert ref_tip(repo, "refs/notes/gascity") == tip
 
     # Stale summary content is detected and repaired.
-    git(repo, "notes", "--ref=refs/notes/gascity", "add", "-f", "-m", "stale", c1, env=sb.env)
+    git(
+        repo,
+        "notes",
+        "--ref=refs/notes/gascity",
+        "add",
+        "-f",
+        "-m",
+        "stale",
+        c1,
+        env=sb.env,
+    )
     stale_tip = ref_tip(repo, "refs/notes/gascity")
     assert sb.run(repo, "doctor").returncode == 1
     sb.json(repo, "rebuild", "--apply")
@@ -999,7 +1323,17 @@ def test_doctor_and_rebuild_repair_stale_or_interrupted_state(sb: Sandbox) -> No
 
     # Invalid records are preserved, reported and excluded from summaries.
     bad_note = note_text(repo, "refs/notes/gascity-events", c1)
-    git(repo, "notes", "--ref=refs/notes/gascity-events", "add", "-f", "-m", bad_note + "\nnot-json", c1, env=sb.env)
+    git(
+        repo,
+        "notes",
+        "--ref=refs/notes/gascity-events",
+        "add",
+        "-f",
+        "-m",
+        bad_note + "\nnot-json",
+        c1,
+        env=sb.env,
+    )
     invalid_tip = ref_tip(repo, "refs/notes/gascity-events")
     bad = sb.run(repo, "rebuild", "--apply", "--json")
     assert bad.returncode == 1
@@ -1020,13 +1354,22 @@ def test_doctor_reports_invalid_records_and_preserves_state(sb: Sandbox) -> None
     before = snapshot_git_state(repo, sb.env)
     # Inject a duplicate/conflicting ID and bad scope into the shareable ref.
     line = next(
-        l for l in note_text(repo, "refs/notes/gascity-events", c1).splitlines() if l.strip()
+        l
+        for l in note_text(repo, "refs/notes/gascity-events", c1).splitlines()
+        if l.strip()
     )
     bad_event = json.loads(line)
     bad_event["scope"] = "private"
     git(
-        repo, "notes", "--ref=refs/notes/gascity-events", "add", "-f", "-m",
-        line + "\n" + json.dumps(bad_event), c1, env=sb.env,
+        repo,
+        "notes",
+        "--ref=refs/notes/gascity-events",
+        "add",
+        "-f",
+        "-m",
+        line + "\n" + json.dumps(bad_event),
+        c1,
+        env=sb.env,
     )
     after_write = snapshot_git_state(repo, sb.env)
     result = sb.run(repo, "doctor", "--json")
@@ -1060,7 +1403,9 @@ def _make_remote_and_clones(
     return origin, clones
 
 
-def test_sync_two_clones_converge_and_never_publish_private_or_summary(sb: Sandbox) -> None:
+def test_sync_two_clones_converge_and_never_publish_private_or_summary(
+    sb: Sandbox,
+) -> None:
     origin, (a, b) = _make_remote_and_clones(sb, 2)
     commit = git(a, "rev-parse", "HEAD", env=sb.env).strip()
     sb.write_beads([open_bead("bead-a"), open_bead("bead-b")])
@@ -1068,10 +1413,51 @@ def test_sync_two_clones_converge_and_never_publish_private_or_summary(sb: Sandb
         sb.init_repo(clone, project="demo", store="demo-store", remote="origin")
     # Independent annotations of the same commit in each clone.
     sb.run(a, "register", "--bead", "bead-a", commit, check=True)
-    sb.run(a, "add", "--bead", "bead-a", "--kind", "decision", "--key", "a-choice", commit, "--text", "A decision.", check=True)
-    sb.run(a, "add", "--bead", "bead-a", "--kind", "observation", "--key", "a-secret", "--scope", "private", commit, "--text", "PRIVATE-A", check=True)
+    sb.run(
+        a,
+        "add",
+        "--bead",
+        "bead-a",
+        "--kind",
+        "decision",
+        "--key",
+        "a-choice",
+        commit,
+        "--text",
+        "A decision.",
+        check=True,
+    )
+    sb.run(
+        a,
+        "add",
+        "--bead",
+        "bead-a",
+        "--kind",
+        "observation",
+        "--key",
+        "a-secret",
+        "--scope",
+        "private",
+        commit,
+        "--text",
+        "PRIVATE-A",
+        check=True,
+    )
     sb.run(b, "register", "--bead", "bead-b", commit, check=True)
-    sb.run(b, "add", "--bead", "bead-b", "--kind", "decision", "--key", "b-choice", commit, "--text", "B decision.", check=True)
+    sb.run(
+        b,
+        "add",
+        "--bead",
+        "bead-b",
+        "--kind",
+        "decision",
+        "--key",
+        "b-choice",
+        commit,
+        "--text",
+        "B decision.",
+        check=True,
+    )
 
     # Dry-run never updates durable refs or pushes.
     a_local_tip = ref_tip(a, "refs/notes/gascity-events")
@@ -1086,8 +1472,12 @@ def test_sync_two_clones_converge_and_never_publish_private_or_summary(sb: Sandb
     remote_events = events_for(origin, "refs/notes/gascity-events")
     remote_ids = {e["id"] for evs in remote_events.values() for e in evs}
     assert any(e["key"] == "a-choice" for evs in remote_events.values() for e in evs)
-    assert b"PRIVATE-A" not in git_bytes(origin, "notes", "--ref=refs/notes/gascity-events", "show", commit)
-    refs_now = git(origin, "for-each-ref", "--format=%(refname)", "refs/notes", env=sb.env).split()
+    assert b"PRIVATE-A" not in git_bytes(
+        origin, "notes", "--ref=refs/notes/gascity-events", "show", commit
+    )
+    refs_now = git(
+        origin, "for-each-ref", "--format=%(refname)", "refs/notes", env=sb.env
+    ).split()
     assert refs_now == ["refs/notes/gascity-events"]
 
     # B merges divergent local and remote note histories, retaining both parents.
@@ -1105,14 +1495,20 @@ def test_sync_two_clones_converge_and_never_publish_private_or_summary(sb: Sandb
     # A catches up and both clones converge on the same events ref tip.
     caught = sb.json(a, "sync", "--remote", "origin", "--apply")
     assert caught["pushed"] is False
-    assert ref_tip(a, "refs/notes/gascity-events") == ref_tip(b, "refs/notes/gascity-events")
+    assert ref_tip(a, "refs/notes/gascity-events") == ref_tip(
+        b, "refs/notes/gascity-events"
+    )
     a_events = all_events(a)
     assert {e["id"] for e in a_events} == {e["id"] for e in b_events}
     assert "PRIVATE-A" in note_text(a, "refs/notes/gascity-private", commit)
     # Remote still has zero private content, and no summary/private refs.
-    remote_refs = git(origin, "for-each-ref", "--format=%(refname)", "refs/notes", env=sb.env).split()
+    remote_refs = git(
+        origin, "for-each-ref", "--format=%(refname)", "refs/notes", env=sb.env
+    ).split()
     assert remote_refs == ["refs/notes/gascity-events"]
-    assert b"PRIVATE-A" not in git_bytes(origin, "notes", "--ref=refs/notes/gascity-events", "show", commit)
+    assert b"PRIVATE-A" not in git_bytes(
+        origin, "notes", "--ref=refs/notes/gascity-events", "show", commit
+    )
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
@@ -1123,7 +1519,9 @@ def git_bytes(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
-def test_sync_conflict_invalid_remote_missing_object_and_denied_push(sb: Sandbox) -> None:
+def test_sync_conflict_invalid_remote_missing_object_and_denied_push(
+    sb: Sandbox,
+) -> None:
     origin, (a, b) = _make_remote_and_clones(sb, 2)
     commit = git(a, "rev-parse", "HEAD", env=sb.env).strip()
     sb.write_beads([open_bead("bead-x")])
@@ -1131,8 +1529,17 @@ def test_sync_conflict_invalid_remote_missing_object_and_denied_push(sb: Sandbox
         sb.init_repo(clone, project="demo", store="demo-store", remote="origin")
         sb.run(clone, "register", "--bead", "bead-x", commit, check=True)
         sb.run(
-            clone, "add", "--bead", "bead-x", "--kind", "decision", "--key", "same-key",
-            commit, "--text", "text from A" if clone == a else "text from B",
+            clone,
+            "add",
+            "--bead",
+            "bead-x",
+            "--kind",
+            "decision",
+            "--key",
+            "same-key",
+            commit,
+            "--text",
+            "text from A" if clone == a else "text from B",
             check=True,
         )
     sb.json(a, "sync", "--remote", "origin", "--apply")
@@ -1144,7 +1551,9 @@ def test_sync_conflict_invalid_remote_missing_object_and_denied_push(sb: Sandbox
     assert ref_tip(b, "refs/notes/gascity-events") == b_tip
     assert "text from B" in note_text(b, "refs/notes/gascity-events", commit)
     assert "text from A" not in note_text(b, "refs/notes/gascity-events", commit)
-    common_b = Path(git(b, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    common_b = Path(
+        git(b, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    )
     assert list((common_b / "gascity-notes" / "conflicts").glob("evt-*.json"))
 
     # Invalid remote record: rejected without replacing good local data.
@@ -1161,11 +1570,23 @@ def test_sync_conflict_invalid_remote_missing_object_and_denied_push(sb: Sandbox
     git(ia, "add", "bad.txt", env=sb.env)
     git(ia, "commit", "-q", "-m", "bad commit", env=sb.env)
     bad_commit = git(ia, "rev-parse", "HEAD", env=sb.env).strip()
-    git(ia, "notes", "--ref=refs/notes/gascity-events", "add", "-m", "not-json", bad_commit, env=sb.env)
+    git(
+        ia,
+        "notes",
+        "--ref=refs/notes/gascity-events",
+        "add",
+        "-m",
+        "not-json",
+        bad_commit,
+        env=sb.env,
+    )
     git(ia, "push", "-q", "origin", "refs/notes/gascity-events", env=sb.env)
     invalid = sb.run(ib, "sync", "--remote", "origin", "--apply")
     assert invalid.returncode == 1
-    assert "invalid" in invalid.stderr.lower() or "not available locally" in invalid.stderr.lower()
+    assert (
+        "invalid" in invalid.stderr.lower()
+        or "not available locally" in invalid.stderr.lower()
+    )
     assert ref_tip(ib, "refs/notes/gascity-events") == ib_tip
     assert "bead-x" in note_text(ib, "refs/notes/gascity-events", commit_bad)
     origin2, (d, e) = _make_remote_and_clones(sb, 2, tag="missing")
@@ -1216,10 +1637,30 @@ def test_sync_requires_config_and_remote_allowlist(sb: Sandbox) -> None:
     disabled = sb.run(repo, "sync", "--remote", "origin", "--dry-run")
     assert disabled.returncode == 2
     assert "disabled" in disabled.stderr.lower()
-    git(sb.root, "init", "--bare", "-q", "-b", "main", str(sb.root / "origin.git"), env=sb.env)
+    git(
+        sb.root,
+        "init",
+        "--bare",
+        "-q",
+        "-b",
+        "main",
+        str(sb.root / "origin.git"),
+        env=sb.env,
+    )
     git(repo, "remote", "add", "origin", str(sb.root / "origin.git"), env=sb.env)
     git(repo, "remote", "add", "other", str(sb.root / "origin.git"), env=sb.env)
-    sb.run(repo, "init", "--force", "--project", "demo", "--store", "demo-store", "--remote", "origin", check=True)
+    sb.run(
+        repo,
+        "init",
+        "--force",
+        "--project",
+        "demo",
+        "--store",
+        "demo-store",
+        "--remote",
+        "origin",
+        check=True,
+    )
     wrong = sb.run(repo, "sync", "--remote", "other", "--dry-run")
     assert wrong.returncode == 2
     assert "allowlisted" in wrong.stderr.lower()
@@ -1244,7 +1685,19 @@ def test_live_gc_import_commands_orders_and_config_validate(tmp_path: Path) -> N
     # Validate config and load the namespaced command surface under a real gc.
     assert run_gc(gc_path, workspace, "config", "show", "--validate").returncode == 0
     listing = gc_output(gc_path, workspace, "notes", "--help")
-    for verb in ("register", "add", "show", "bead", "context", "reconcile", "rebuild", "sync", "doctor", "init", "backfill"):
+    for verb in (
+        "register",
+        "add",
+        "show",
+        "bead",
+        "context",
+        "reconcile",
+        "rebuild",
+        "sync",
+        "doctor",
+        "init",
+        "backfill",
+    ):
         assert verb in listing
     help_add = gc_output(gc_path, workspace, "notes", "add", "--help")
     assert "--key" in help_add and "verification" in help_add
@@ -1255,13 +1708,22 @@ def test_live_gc_import_commands_orders_and_config_validate(tmp_path: Path) -> N
     # Exercise pure-git commands through the real gc importer binding.
     repo = workspace.rig_dir
     env = dict(workspace.env)
-    env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@e"})
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        }
+    )
     git(repo, "init", "-q", "-b", "main", env=env)
     (repo / "file.txt").write_text("hello\n", encoding="utf-8")
     git(repo, "add", "file.txt", env=env)
     git(repo, "commit", "-q", "-m", "one", env=env)
     commit = git(repo, "rev-parse", "HEAD", env=env).strip()
-    init_res = run_gc(gc_path, workspace, "notes", "init", "--project", "demo", "--store", "demo")
+    init_res = run_gc(
+        gc_path, workspace, "notes", "init", "--project", "demo", "--store", "demo"
+    )
     assert init_res.returncode == 0, init_res.stderr
     show_res = run_gc(gc_path, workspace, "notes", "show", commit, "--json")
     assert show_res.returncode == 0, show_res.stderr

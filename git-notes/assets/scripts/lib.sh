@@ -902,7 +902,7 @@ EOF
 resolve_repo_context() {
     # resolve_repo_context [RIG] [CITY] [IGNORE_MISMATCH]
     local want_rig="${1:-}" want_city="${2:-}" ignore_mismatch="${3:-0}"
-    local cwd_top cwd_common city gc rpath rcommon rname
+    local cwd_top cwd_common city gc rpath rcommon rname work_top
     cwd_top=$(git rev-parse --show-toplevel 2>/dev/null || true)
     cwd_common=""
     if [ -n "$cwd_top" ]; then
@@ -934,6 +934,12 @@ resolve_repo_context() {
             CTX_RIG_PREFIX=$(rig_field "$rname" prefix)
             CTX_RIG_HQ=$(rig_field "$rname" hq)
             CTX_RIG_SUSPENDED=$(rig_field "$rname" suspended)
+            # In a Kubernetes session the rig path is a placeholder with only
+            # store identity; the checkout is the session's work directory.
+            if [ "$rname" = "${GC_RIG:-}" ] && [ -n "${GC_DIR:-}" ] && ! git_common_dir "$rpath" >/dev/null 2>&1; then
+                work_top=$(git -C "$GC_DIR" rev-parse --show-toplevel 2>/dev/null || true)
+                [ -z "$work_top" ] || rpath="$work_top"
+            fi
             if [ -n "$rpath" ] && [ -d "$rpath" ]; then
                 rcommon=$(git_common_dir "$rpath" 2>/dev/null || true)
                 if [ -n "$cwd_common" ] && [ -n "$rcommon" ] && [ "$cwd_common" != "$rcommon" ] && [ "$ignore_mismatch" != "1" ]; then

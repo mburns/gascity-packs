@@ -39,8 +39,14 @@ also works in current loaders):
 
 ```toml
 [imports.notes]
-source = "../gascity-packs/git-notes"   # local path, or a durable git URL
+source = "./packs/git-notes"   # a copy inside the city, or a durable git URL
 ```
+
+With Kubernetes sessions, do not import from a path outside the city. Pods
+receive only the city directory, so such an import stops every pod in the city
+from starting (`gc init: ... city import "notes": loading pack.toml: ... no such
+file or directory`), whether or not its agent uses notes. Symlinks do not help:
+a linked directory arrives empty.
 
 Then:
 
@@ -75,6 +81,14 @@ gc notes init --rig <rig-name> --project <project-id> --store <bead-store-id> \
 Outside a city rig, run from the repository with explicit `--project` and
 `--store`. `--rig` requires a city context (`GC_CITY_PATH` or `--city`).
 `--force` replaces differing existing values.
+
+### Kubernetes sessions
+
+A pod works in its own clone, which starts without the identity config and is
+deleted with the pod, along with any records in it. To keep records, run
+`gc notes init ... --remote origin` in the pod's checkout, then
+`gc notes sync --apply` before the session ends. Private records are never
+synced, so they do not outlive the pod.
 
 ## Storage and integrity
 
