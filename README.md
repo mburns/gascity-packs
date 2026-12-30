@@ -149,6 +149,11 @@ Browse the tree for the current set; each pack has its own README.
 
 - [cass](./cass) adds a shared `cass-search` prompt fragment and Claude skill
   overlay for searching past coding-agent sessions.
+- [git-notes](./git-notes) keeps bounded project memory in Git notes tied to
+  Beads IDs and full commit IDs: register commit/bead associations, record
+  decisions and verification evidence, query path context, reconcile closures
+  through event/scheduled orders, rebuild summaries, backfill from Beads
+  metadata and opt-in sync the shareable notes ref.
 
 ### Oversight packs
 

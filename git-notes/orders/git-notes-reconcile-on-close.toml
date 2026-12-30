@@ -1,0 +1,11 @@
+# Requests one bounded reconciliation pass when any bead closes. The order
+# carries no commit/bead association; reconciliation only observes already
+# registered pairs and never mutates Beads or emits work into a worker pool.
+# Tracking beads created by orders are ignored unless explicitly registered.
+[order]
+description = "Reconcile registered git-notes commit pairs when a bead closes"
+scope = "city"
+trigger = "event"
+on = "bead.closed"
+exec = "bash \"$GC_PACK_DIR/assets/scripts/order-reconcile.sh\""
+timeout = "5m"

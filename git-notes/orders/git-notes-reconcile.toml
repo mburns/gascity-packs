@@ -1,0 +1,10 @@
+# Periodic repair pass covering missed events, controller restarts and late
+# registration. Same idempotent helper as the event order; a full pass works
+# after loss of the disposable cursor cache.
+[order]
+description = "Periodically reconcile registered git-notes commit pairs with Beads state"
+scope = "city"
+trigger = "cooldown"
+interval = "15m"
+exec = "bash \"$GC_PACK_DIR/assets/scripts/order-reconcile.sh\""
+timeout = "5m"

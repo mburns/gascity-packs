@@ -1,0 +1,11 @@
+# git-notes — git-notes-backed project memory for Gas City and Beads.
+#
+# A standalone opt-in pack. Commands are exposed through the import binding
+# chosen by the consuming city; the examples in the README use the binding
+# `notes` (so `gc notes register ...`). No services, agents, databases,
+# hooks or mandatory global prompt injection are installed.
+
+[pack]
+name = "git-notes"
+version = "0.1.0"
+schema = 2

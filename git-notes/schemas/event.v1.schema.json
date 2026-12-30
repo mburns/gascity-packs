@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gascity-packs/git-notes/event.v1",
+  "title": "Gas City git-notes event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "id",
+    "kind",
+    "scope",
+    "project",
+    "store",
+    "bead",
+    "commit",
+    "key",
+    "at",
+    "text"
+  ],
+  "properties": {
+    "v": { "const": 1 },
+    "id": { "type": "string", "pattern": "^evt-[0-9a-f]{16,64}$" },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "registration",
+        "decision",
+        "observation",
+        "handoff",
+        "review",
+        "verification",
+        "closure"
+      ]
+    },
+    "scope": { "type": "string", "enum": ["public", "private"] },
+    "project": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+    "store": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+    "bead": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "text": { "type": "string", "maxLength": 8192 },
+    "agent": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "session": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "formula": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "step": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "convoy": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "supersedes": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "check": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "result": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "tree": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "env": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "run": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "source": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "closed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    }
+  }
+}
