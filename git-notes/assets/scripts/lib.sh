@@ -186,6 +186,17 @@ validate_event_line() {
     printf '%s' "$line" | jq -e "$EVENT_VALIDATE_JQ" >/dev/null 2>&1
 }
 
+notes_valid_events() {
+    # notes_valid_events REPO REF -> every event validate_event_line accepts, one
+    # per line, in commit order
+    local repo="$1" ref="$2"
+    git -C "$repo" show-ref --verify --quiet "$ref" || return 0
+    git -C "$repo" notes --ref="$ref" list 2>/dev/null | LC_ALL=C sort -k2 | cut -d' ' -f1 \
+        | git -C "$repo" cat-file --batch 2>/dev/null \
+        | jq -R -c --argjson max "$MAX_EVENT_BYTES" \
+            "select(utf8bytelength <= \$max) | fromjson? | select(try ($EVENT_VALIDATE_JQ) catch false)"
+}
+
 canonical_event_line() {
     printf '%s' "$1" | jq -cS .
 }

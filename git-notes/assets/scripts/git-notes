@@ -741,36 +741,22 @@ reconcile_repo_once() {
     fi
     local tmp
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/git-notes-reconcile.XXXXXX") || { REC_FAILED=1; return 1; }
-    local ref commits commit note line
-    : > "$tmp/pairs.raw"
-    : > "$tmp/mismatch"
-    for ref in "$EVENTS_REF" "$PRIVATE_REF"; do
-        commits=$(notes_list_commits "$CTX_REPO" "$ref")
-        while IFS= read -r commit || [ -n "$commit" ]; do
-            [ -n "$commit" ] || continue
-            notes_show_note "$CTX_REPO" "$ref" "$commit" > "$tmp/note" 2>/dev/null || continue
-            while IFS= read -r line || [ -n "$line" ]; do
-                [ -n "$line" ] || continue
-                validate_event_line "$line" || continue
-                if printf '%s' "$line" | jq -e '.kind == "registration"' >/dev/null 2>&1; then
-                    local p s b c sc
-                    p=$(printf '%s' "$line" | jq -r '.project')
-                    s=$(printf '%s' "$line" | jq -r '.store')
-                    b=$(printf '%s' "$line" | jq -r '.bead')
-                    c=$(printf '%s' "$line" | jq -r '.commit')
-                    sc=$(printf '%s' "$line" | jq -r '.scope')
-                    if [ "$p" != "$CFG_PROJECT" ] || [ "$s" != "$CFG_STORE" ]; then
-                        printf 'unresolved mapping: event %s for bead %s has project=%s store=%s, local identity is project=%s store=%s\n' \
-                            "$(printf '%s' "$line" | jq -r '.id')" "$b" "$p" "$s" "$CFG_PROJECT" "$CFG_STORE" >> "$tmp/mismatch"
-                        continue
-                    fi
-                    printf '%s\t%s\t%s\n' "$b" "$c" "$sc" >> "$tmp/pairs.raw"
-                fi
-            done < "$tmp/note"
-        done <<EOF
-$commits
-EOF
+    # Read every note at once: the history only grows, and a process per event
+    # made one pass outlast the order's timeout.
+    notes_valid_events "$CTX_REPO" "$EVENTS_REF" > "$tmp/events.public"
+    notes_valid_events "$CTX_REPO" "$PRIVATE_REF" > "$tmp/events.private"
+    local mine
+    for mine in true false; do
+        cat "$tmp/events.public" "$tmp/events.private" | jq -r \
+            --argjson mine "$mine" --arg project "$CFG_PROJECT" --arg store "$CFG_STORE" '
+            select(.kind == "registration")
+            | select((.project == $project and .store == $store) == $mine)
+            | if $mine then [.bead, .commit, .scope] | @tsv
+              else "unresolved mapping: event \(.id) for bead \(.bead) has project=\(.project) store=\(.store), local identity is project=\($project) store=\($store)"
+              end' > "$tmp/registrations.$mine"
     done
+    mv "$tmp/registrations.true" "$tmp/pairs.raw"
+    mv "$tmp/registrations.false" "$tmp/mismatch"
     REC_UNRESOLVED=$((REC_UNRESOLVED + $(lines_count "$tmp/mismatch")))
     if [ -s "$tmp/mismatch" ]; then
         cat "$tmp/mismatch" >> "$diag"
@@ -832,21 +818,54 @@ EOF
         return 1
     fi
 
-    local bead commit scope key status closed_at at event existing target_ref pending_file
-    while IFS=$'\t' read -r bead commit scope; do
-        [ -n "$bead" ] || continue
+    # Settle in one pass the pairs that need no write: bead unknown, still open,
+    # or its closure already recorded exactly as build_closure_event writes it.
+    # Only the rest are looked at one by one.
+    if ! jq -R -r --arg project "$CFG_PROJECT" --arg store "$CFG_STORE" \
+        --slurpfile beads "$tmp/beads.json" \
+        --slurpfile public "$tmp/events.public" --slurpfile private "$tmp/events.private" '
+        def closures($events): reduce ($events[] | select(.kind == "closure")) as $e
+            ({}; .[[$e.bead, $e.commit, $e.key] | @json] = ($e | del(.id, .at)));
+        (reduce ($beads[0][] | select(.id | type == "string")) as $b
+            ({}; if has($b.id) then . else .[$b.id] = $b end)) as $by_id
+        | {public: closures($public), private: closures($private)} as $recorded
+        | foreach (., inputs) as $line (null; $line; .)
+        | split("\t") as [$bead, $commit, $scope]
+        | $by_id[$bead] as $b
+        | (if $b == null then "missing"
+           elif $b.status != "closed" then "settled"
+           else
+               (($b.closed_at // "") | if test("^[A-Za-z0-9._:-]+$") then . else "" end) as $at
+               | (if $at == "" then "closed:observed-first" else "closed:" + $at end) as $key
+               | ({v: 1, kind: "closure", scope: $scope, project: $project, store: $store,
+                   bead: $bead, commit: $commit, key: $key, text: "bead closed"}
+                  + (if $at == "" then {} else {closed_at: $at} end)) as $want
+               | if $recorded[$scope][[$bead, $commit, $key] | @json] == $want then "settled" else "check" end
+           end) as $verdict
+        | [$verdict, $bead, $commit, $scope] | @tsv
+        ' "$tmp/selected" > "$tmp/verdicts"; then
+        REC_FAILED=$((REC_FAILED + 1))
+        printf 'cannot compare %s pairs with the bead list\n' "$selected_count" >> "$tmp/diag.repo"
+        sed "s/^/rig ${CTX_RIG:-$(basename "$CTX_REPO")}: /" "$tmp/diag.repo" >> "$diag"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    local verdict bead commit scope closed_at at event existing target_ref pending_file
+    while IFS=$'\t' read -r verdict bead commit scope; do
         REC_EXAMINED=$((REC_EXAMINED + 1))
+        case "$verdict" in
+            missing)
+                REC_UNRESOLVED=$((REC_UNRESOLVED + 1))
+                printf 'unresolved bead %s (commit %s): bead not found\n' "$bead" "$commit" >> "$tmp/diag.repo"
+                continue
+                ;;
+            settled)
+                REC_UNCHANGED=$((REC_UNCHANGED + 1))
+                continue
+                ;;
+        esac
         BEAD_JSON=$(jq -c --arg id "$bead" 'first(.[] | select(.id == $id)) // empty' "$tmp/beads.json" 2>/dev/null)
-        if [ -z "$BEAD_JSON" ]; then
-            REC_UNRESOLVED=$((REC_UNRESOLVED + 1))
-            printf 'unresolved bead %s (commit %s): bead not found\n' "$bead" "$commit" >> "$tmp/diag.repo"
-            continue
-        fi
-        status=$(printf '%s' "$BEAD_JSON" | jq -r '.status // ""' 2>/dev/null || true)
-        if [ "$status" != "closed" ]; then
-            REC_UNCHANGED=$((REC_UNCHANGED + 1))
-            continue
-        fi
         closed_at=$(printf '%s' "$BEAD_JSON" | jq -r '.closed_at // ""' 2>/dev/null || true)
         at=$(now_utc)
         event=$(build_closure_event "$CTX_REPO" "$CFG_PROJECT" "$CFG_STORE" "$bead" "$commit" "$scope" "$at" "$closed_at") || {
@@ -880,7 +899,7 @@ EOF
         fi
         printf '%s\n' "$event" >> "$pending_file"
         REC_ADDED=$((REC_ADDED + 1))
-    done < "$tmp/selected"
+    done < "$tmp/verdicts"
 
     if [ "$dry_run" != "1" ]; then
         local pending_public_count pending_private_count
