@@ -406,6 +406,6 @@ schema = 1
   [[pack.release]]
     version = "0.1.0"
     ref = "main"
-    commit = "3a306dc1f991c4a71a2c9b02549888d6bd9b0fe1"
-    hash = "sha256:824a02553da4f32cb40512fabf36039de2564f63995ed3884618b716bfa6b77d"
+    commit = "30ceaabe017ecf17fc85029436828056c53f3e50"
+    hash = "sha256:c459f7c3d0b4a984e4db39257e9ad67e37fb4d45b42c168d20443f30dcff706e"
     description = "Initial git-notes pack release: storage refs, register/add/show/bead/context/doctor commands, event and scheduled reconciliation orders, rebuild recovery, explicit two-clone sync and Beads-metadata backfill."
